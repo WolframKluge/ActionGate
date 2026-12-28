@@ -1,0 +1,16 @@
+node_modules
+data
+.env
+gate.config.json
+# Made during deployment. These hold secrets.
+/site.json
+/out
+/rpms
+*.key
+*.rpm
+*.iso
+*.db
+/openbao-token
+/front-token
+/cluster-ca.crt
+/cluster.json

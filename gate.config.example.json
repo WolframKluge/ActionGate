@@ -1,0 +1,45 @@
+{
+  "publicUrl": "http://localhost:4100",
+  "listen": 4100,
+  "db": "data/gate.db",
+  "caps": { "hour": 20, "day": 60 },
+  "approvalTtlSeconds": 86400,
+  "allowSyncedPasskeys": false,
+  "auditWebhook": null,
+  "facades": [{
+    "name": "keycloak",
+    "listen": 4000,
+    "upstream": "http://127.0.0.1:8080",
+    "hook": true,
+    "caller": { "introspect": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token/introspect", "user": "username" },
+    "credential": { "type": "oauth", "tokenUrl": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token", "clientId": "actiongate", "env": "KEYCLOAK_GATE_SECRET" },
+    "allow": [
+      { "method": "POST", "path": "/realms/{realm}/protocol/openid-connect/{endpoint}" },
+      { "method": "POST", "path": "/realms/{realm}/login-actions/{step}" },
+      { "method": "POST", "path": "/admin/realms/{realm}/users/{user}/logout" }
+    ],
+    "gate": [
+      { "id": "disable-user", "containment": true, "label": "Disable a user", "method": "PUT", "path": "/admin/realms/{realm}/users/{user}", "approvals": 0, "overCapApprovals": 1,
+        "snapshot": { "user": "/admin/realms/{realm}/users/{user}" }, "title": "{user.username}",
+        "drop": ["access", "userProfileMetadata"], "onlyChanges": { "snapshot": "user", "fields": { "enabled": false } },
+        "undo": { "approvals": 1, "method": "PUT", "path": "/admin/realms/{realm}/users/{user.id}", "body": { "$from": "user", "omit": ["userProfileMetadata", "access"] } } },
+      { "id": "edit-user", "label": "Change a user", "method": "PUT", "path": "/admin/realms/{realm}/users/{user}", "approvals": 1, "overCapApprovals": 2,
+        "snapshot": { "user": "/admin/realms/{realm}/users/{user}" }, "title": "{user.username}", "drop": ["access", "userProfileMetadata"],
+        "undo": { "approvals": 1, "method": "PUT", "path": "/admin/realms/{realm}/users/{user.id}", "body": { "$from": "user", "omit": ["userProfileMetadata", "access"] } } },
+      { "id": "delete-user", "label": "Delete a user", "method": "DELETE", "path": "/admin/realms/{realm}/users/{user}", "approvals": 1, "overCapApprovals": 2,
+        "snapshot": { "user": "/admin/realms/{realm}/users/{user}", "groups": "/admin/realms/{realm}/users/{user}/groups?briefRepresentation=true&max=1000", "roles": "/admin/realms/{realm}/users/{user}/role-mappings/realm" },
+        "title": "{user.username}",
+        "undo": { "approvals": 1, "method": "POST", "path": "/admin/realms/{realm}/partialImport",
+          "body": { "ifResourceExists": "FAIL", "users": [{ "$from": "user", "omit": ["userProfileMetadata", "access"], "with": { "groups": { "$from": "groups", "pluck": "path" }, "realmRoles": { "$from": "roles", "pluck": "name" } } }] } } },
+      { "id": "join-group", "label": "Add a user to a group", "method": "PUT", "path": "/admin/realms/{realm}/users/{user}/groups/{group}", "approvals": 1, "overCapApprovals": 2,
+        "snapshot": { "user": "/admin/realms/{realm}/users/{user}", "target": "/admin/realms/{realm}/groups/{group}" }, "title": "{user.username} joins {target.name}",
+        "undo": { "approvals": 0, "method": "DELETE", "path": "/admin/realms/{realm}/users/{user.id}/groups/{group}" } },
+      { "id": "grant-role", "label": "Grant realm roles", "method": "POST", "path": "/admin/realms/{realm}/users/{user}/role-mappings/realm", "approvals": 1, "overCapApprovals": 2,
+        "snapshot": { "user": "/admin/realms/{realm}/users/{user}" }, "title": "New role for {user.username}",
+        "undo": { "approvals": 0, "method": "DELETE", "path": "/admin/realms/{realm}/users/{user.id}/role-mappings/realm", "body": { "$from": "body" } } },
+      { "id": "delete-realm", "label": "Delete a whole realm", "method": "DELETE", "path": "/admin/realms/{realm}", "approvals": 2, "overCapApprovals": 2, "holdSeconds": 86400,
+        "snapshot": { "realm": "/admin/realms/{realm}" }, "title": "Realm {realm.realm}" }
+    ],
+    "default": { "id": "other-write", "label": "Unlisted change", "approvals": 1, "overCapApprovals": 2 }
+  }]
+}

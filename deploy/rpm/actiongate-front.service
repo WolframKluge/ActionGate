@@ -1,0 +1,38 @@
+[Unit]
+Description=ActionGate front
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/actiongate/front.json
+
+[Service]
+User=actiongate-front
+EnvironmentFile=/etc/actiongate/front.env
+Environment=GATE_CONFIG=/etc/actiongate/front.json NODE_NO_WARNINGS=1
+ExecStart=/usr/libexec/actiongate/node /usr/lib/actiongate/src/main.ts
+Restart=always
+RestartSec=2
+StateDirectory=actiongate-front
+StateDirectoryMode=0700
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target

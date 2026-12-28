@@ -1,0 +1,33 @@
+{
+  "name": "actiongate",
+  "version": "0.1.0",
+  "description": "A facade that holds critical admin actions until the right people sign them with a security key",
+  "main": "src/main.ts",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "test": "node --test test/engine.test.ts",
+    "start": "node src/main.ts",
+    "invite": "node src/cli.ts invite",
+    "gate": "node src/cli.ts",
+    "check": "tsc",
+    "test:e2e": "node --test test/keycloak.e2e.ts",
+    "test:kube": "node --test --test-force-exit test/kubernetes.test.ts",
+    "test:sites": "dev/sites-test.sh"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  }
+}

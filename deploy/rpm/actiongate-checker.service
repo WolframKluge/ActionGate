@@ -1,0 +1,36 @@
+[Unit]
+Description=ActionGate checker
+After=network-online.target openbao.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+ConditionPathExists=/etc/actiongate/checker.json
+
+[Service]
+User=actiongate-checker
+EnvironmentFile=/etc/actiongate/checker.env
+Environment=CHECKER_CONFIG=/etc/actiongate/checker.json NODE_NO_WARNINGS=1
+ExecStart=/usr/libexec/actiongate/node /usr/lib/actiongate/src/checker-main.ts
+Restart=always
+RestartSec=2
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target

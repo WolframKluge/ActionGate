@@ -1,0 +1,61 @@
+{
+  "publicUrl": "http://localhost:4100",
+  "listen": 4100,
+  "db": "data/gate.db",
+  "caps": {
+    "hour": 20,
+    "day": 60
+  },
+  "approvalTtlSeconds": 86400,
+  "allowSyncedPasskeys": false,
+  "auditWebhook": null,
+  "facades": [
+    {
+      "name": "openshift",
+      "kind": "kubernetes",
+      "listen": 4443,
+      "upstream": "https://api.cluster.example:6443",
+      "upstreamCaFile": "certs/ca.crt",
+      "tls": {
+        "cert": "certs/tls.crt",
+        "key": "certs/tls.key"
+      },
+      "credential": {
+        "type": "bearer-file",
+        "path": "certs/gate-token"
+      },
+      "caller": {
+        "method": "POST",
+        "path": "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+        "body": {
+          "apiVersion": "authentication.k8s.io/v1",
+          "kind": "SelfSubjectReview"
+        },
+        "user": "status.userInfo.username"
+      },
+      "webhook": {
+        "mode": "audit",
+        "name": "actiongate",
+        "listen": 4444,
+        "url": "https://gate.example:4444",
+        "caFile": "certs/ca.crt",
+        "tls": {
+          "cert": "certs/tls.crt",
+          "key": "certs/tls.key"
+        },
+        "env": "KUBE_WEBHOOK_SECRET",
+        "user": "system:serviceaccount:actiongate:actiongate",
+        "trusted": [
+          "system:apiserver",
+          "system:kube-controller-manager",
+          "system:kube-scheduler",
+          "system:node:*",
+          "system:serviceaccount:kube-system:*",
+          "system:serviceaccount:openshift-*",
+          "system:serviceaccount:actiongate:openbao"
+        ]
+      },
+      "rulesFile": "rules/openshift.json"
+    }
+  ]
+}

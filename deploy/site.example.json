@@ -1,0 +1,15 @@
+{
+  "publicUrl": "https://approve.example.internal:8443",
+  "gateName": "api-gate.example.internal",
+  "nodes": [
+    { "name": "gate-dc1", "ip": "10.1.0.10", "netmask": "255.255.255.0", "gateway": "10.1.0.1", "mac": "52:54:00:00:01:10", "disk": "/dev/disk/by-id/CHANGE-ME-1", "roles": ["vault", "front"] },
+    { "name": "gate-dc2", "ip": "10.2.0.10", "netmask": "255.255.255.0", "gateway": "10.2.0.1", "mac": "52:54:00:00:02:10", "disk": "/dev/disk/by-id/CHANGE-ME-2", "roles": ["vault", "front"] },
+    { "name": "gate-site3", "ip": "10.3.0.10", "netmask": "255.255.255.0", "gateway": "10.3.0.1", "mac": "52:54:00:00:03:10", "disk": "/dev/disk/by-id/CHANGE-ME-3", "roles": ["vault"] }
+  ],
+  "dns": ["10.1.0.53", "10.2.0.53"], "ntp": ["10.1.0.123", "10.2.0.123"],
+  "adminPasswordHash": "make it with: openssl passwd -6",
+  "clusterNets": ["10.1.8.0/24"],
+  "caps": { "hour": 20, "day": 60 },
+  "cluster": { "name": "openshift", "api": "https://api.ocp.example.internal:6443", "webhookUrl": "https://check.example.internal:8301", "webhookMode": "audit",
+    "caFile": "cluster-ca.crt", "frontTokenFile": "front-token", "openbaoTokenFile": "openbao-token" }
+}
