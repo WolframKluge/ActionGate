@@ -1,0 +1,135 @@
+# Start by hand: Actions -> "Build with Kimi and Opus" -> Run workflow, and describe the task.
+# Kimi writes the code, Opus reviews and fixes it, and the result comes to you as a pull request.
+# Needs the secret REQUESTY_API_KEY. The task and the code of this repository go to Requesty and the model providers.
+name: Build with Kimi and Opus
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What should be built or fixed?
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency: agent-build
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_URL: ${{ vars.REQUESTY_URL || 'https://router.requesty.ai' }}
+  BUILD_MODEL: ${{ vars.BUILD_MODEL || 'moonshot/kimi-k2.7-code' }}
+  REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'anthropic/claude-opus-5-6' }}
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+  # Claude Code does not know the limits of gateway model names. This is a careful value.
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000"
+
+jobs:
+  # This job has the model key and no right to change the repository. It hands over a patch.
+  agents:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      checks: ${{ steps.checks.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.24.0"
+      - name: Install
+        run: |
+          npm ci --ignore-scripts
+          npm install --global @anthropic-ai/claude-code@2.1.358
+
+      - name: Check that both models answer
+        env:
+          KEY: ${{ secrets.REQUESTY_API_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Add the secret REQUESTY_API_KEY in Settings > Secrets and variables > Actions."; exit 1; }
+          for m in "$BUILD_MODEL" "$REVIEW_MODEL"; do
+            code=$(curl -sS -m 120 -o "$RUNNER_TEMP/ping.json" -w '%{http_code}' "$BASE_URL/v1/messages" \
+              -H "authorization: Bearer $KEY" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+              -d "{\"model\":\"$m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}]}")
+            [ "$code" = 200 ] || { echo "::error::Model $m: HTTP $code. Set the right ID in the variable BUILD_MODEL or REVIEW_MODEL."; head -c 600 "$RUNNER_TEMP/ping.json"; exit 1; }
+            echo "$m answers"
+          done
+
+      - name: Kimi builds
+        env:
+          ANTHROPIC_BASE_URL: ${{ env.BASE_URL }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.REQUESTY_API_KEY }}
+          TASK: ${{ inputs.task }}
+        run: |
+          export ANTHROPIC_MODEL="$BUILD_MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$BUILD_MODEL" ANTHROPIC_DEFAULT_SONNET_MODEL="$BUILD_MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$BUILD_MODEL" CLAUDE_CODE_SUBAGENT_MODEL="$BUILD_MODEL"
+          claude -p "You are working on ActionGate, a security product. Read README.md first. Keep the code small and in the style of what is there. Add or update tests. Run 'npx tsc' and 'npm test' until both pass. Do not commit, do not touch .github, and never put real keys or passwords into files.
+
+          Task: $TASK" --max-turns 80 --allowedTools "Read,Edit,Write,Glob,Grep,Bash"
+
+      - name: Opus reviews and fixes
+        env:
+          ANTHROPIC_BASE_URL: ${{ env.BASE_URL }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.REQUESTY_API_KEY }}
+          TASK: ${{ inputs.task }}
+        run: |
+          export ANTHROPIC_MODEL="$REVIEW_MODEL" ANTHROPIC_DEFAULT_OPUS_MODEL="$REVIEW_MODEL" ANTHROPIC_DEFAULT_SONNET_MODEL="$REVIEW_MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$REVIEW_MODEL" CLAUDE_CODE_SUBAGENT_MODEL="$REVIEW_MODEL"
+          git add -A
+          claude -p "Another model has just changed this security product for the task below. Review the change (git diff --cached $GITHUB_SHA) as an attacker would: ways around approval, leaked secrets, fail-open behaviour, wrong error handling, missing tests. Fix what is wrong and run 'npx tsc' and 'npm test'. Do not commit and do not touch .github. End with a short, plain summary of what was changed, what you fixed and what is still open.
+
+          Task: $TASK" --max-turns 60 --allowedTools "Read,Edit,Write,Glob,Grep,Bash" | tee "$RUNNER_TEMP/review.md"
+
+      - name: Run the checks ourselves
+        id: checks
+        run: |
+          if npx tsc && node --test test/engine.test.ts; then echo result=passed >> "$GITHUB_OUTPUT"; else echo result=FAILED >> "$GITHUB_OUTPUT"; fi
+
+      - name: Pack the change
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          git add -A
+          git diff --cached --binary "$GITHUB_SHA" > "$RUNNER_TEMP/out/change.patch"
+          cp "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/out/
+
+  # This job may write to the repository. It runs no code from the change and never sees the model key.
+  pull-request:
+    needs: agents
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/in/
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TASK: ${{ inputs.task }}
+          CHECKS: ${{ needs.agents.outputs.checks }}
+        run: |
+          [ -s "$RUNNER_TEMP/in/change.patch" ] || { echo "Nothing was changed." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          git apply --index "$RUNNER_TEMP/in/change.patch"
+          if git diff --cached --name-only --no-renames | grep -q '^\.github/'; then echo "::error::The change touches .github. Refused."; exit 1; fi
+          branch="agent/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -q -m "Agent change: ${TASK:0:60}"
+          git push -q origin "$branch"
+          { echo "Task: $TASK"; echo; echo "Type check and unit tests: **$CHECKS**. The Kubernetes, Keycloak and three-site tests did not run."; echo; echo "Built by $BUILD_MODEL, reviewed by $REVIEW_MODEL. Read the change yourself before you merge."; echo; head -c 20000 "$RUNNER_TEMP/in/review.md"; } > "$RUNNER_TEMP/body.md"
+          gh pr create --base "$GITHUB_REF_NAME" --head "$branch" --title "Agent: ${TASK:0:60}" --body-file "$RUNNER_TEMP/body.md" ||
+            echo "Branch $branch is pushed. Open the pull request here: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$branch?expand=1" | tee -a "$GITHUB_STEP_SUMMARY"

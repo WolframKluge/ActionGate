@@ -135,6 +135,18 @@ The sticks and `out/` hold secrets. Wipe the sticks afterwards and lock away `ou
 
 Not done yet: a run on real hardware or OpenShift. The packages were installed and started as three AlmaLinux 9 systems without systemd, SELinux and firewalld. The installation file was only checked for its syntax. In this small set-up, front and checker share a server at two sites; for full separation, give the front its own servers (role `front` only).
 
+## Build with Kimi and Opus on GitHub
+
+The workflow `.github/workflows/build.yml` lets two models work on this repository through [Requesty](https://www.requesty.ai): Kimi writes the code, Opus reviews and fixes it, and you get a pull request. It only starts when the owner starts it.
+
+1. In Requesty, make an API key **with a spending limit**.
+2. On GitHub: Settings > Secrets and variables > Actions > New repository secret: `REQUESTY_API_KEY`.
+3. Settings > Actions > General > allow GitHub Actions to create pull requests.
+4. Actions > "Build with Kimi and Opus" > Run workflow, and describe the task.
+
+Variables, if needed: `BUILD_MODEL`, `REVIEW_MODEL`, `REQUESTY_URL` (`https://router.eu.requesty.ai` for the EU, with EU models).
+The code goes to Requesty and the model providers. The agents can run commands on the GitHub runner while the key is there, so keep the limit low and give tasks only from text you trust.
+
 ## Roles
 
 `requester` and `approver` can go together, but nobody approves their own request. `engineer` confirms new keys, and
