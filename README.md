@@ -189,7 +189,7 @@ Until a second engineer has enrolled, new keys work at once. After that, two eng
 - Keys, roles and the record carry a keyed hash. A key planted in the database is refused.
 - A freeze does not stop containment, such as disabling a user. So a stolen key cannot use it to protect an attacker.
 - Bodies and old values are encrypted at rest. Passwords and tokens are hidden from approvers and the record.
-- If the gate fails, critical actions stop. So do the passed-through ones: keep an emergency way in.
+- If the gate fails, critical actions stop. So do the passed-through ones: keep an emergency way in. ([#39](https://github.com/WolframKluge/ActionGate/issues/39))
 
 ## What it does not do yet
 
@@ -203,20 +203,20 @@ With three sites, these gaps matter most:
 
 Also:
 
-- Each front has its own list of waiting requests. If a front is lost, people send those again. What was signed and handed to a checker is safe.
+- Each front has its own list of waiting requests. If a front is lost, people send those again. What was signed and handed to a checker is safe. ([#26](https://github.com/WolframKluge/ActionGate/issues/26))
 - **It protects nothing that can be reached another way.** Put the system behind it on a network where only the
   gate can connect, and take critical rights from people's accounts. Only the Kubernetes webhook
-  notices a bypass.
-- HTTP only. No LDAP, RDP, SSH or database protocols. WebSockets pass or are refused, but cannot be held.
-- Only Keycloak and plain Kubernetes are tested. Other systems need their own rules in the configuration.
+  notices a bypass. ([#38](https://github.com/WolframKluge/ActionGate/issues/38))
+- HTTP only. No LDAP, RDP, SSH or database protocols. WebSockets pass or are refused, but cannot be held. ([#42](https://github.com/WolframKluge/ActionGate/issues/42), [#43](https://github.com/WolframKluge/ActionGate/issues/43))
+- Only Keycloak and plain Kubernetes are tested. Other systems need their own rules in the configuration. ([#34](https://github.com/WolframKluge/ActionGate/issues/34), [#40](https://github.com/WolframKluge/ActionGate/issues/40))
 - A deleted Keycloak user comes back with the same ID, groups and realm roles, but without password, second
-  factor or client roles.
+  factor or client roles. ([#44](https://github.com/WolframKluge/ActionGate/issues/44))
 - Without separate checkers: whoever controls the gate's host controls the gate: its code, rules, key list and upstream credential. Protect it
   like a domain controller. The freeze lives in the gate too, so also practise disabling its account in Keycloak.
-- It refuses synced passkeys, but believes what the key says about itself. It does not check the maker's certificate.
+- It refuses synced passkeys, but believes what the key says about itself. It does not check the maker's certificate. ([#41](https://github.com/WolframKluge/ActionGate/issues/41))
 - Without separate checkers: whoever can write the database still can delete rows, such as the count for the cap or the freeze.
-- One stolen key can disable up to 20 accounts an hour. There is no list of accounts that need more signatures yet.
-- An approver on a compromised computer can be shown something false. Use separate computers for approvals.
-- Without separate checkers: one process, one SQLite file, no high availability.
-- With checkers: whoever takes over a checker's server can act on the cluster until its login is taken away.
+- One stolen key can disable up to 20 accounts an hour. There is no list of accounts that need more signatures yet. ([#32](https://github.com/WolframKluge/ActionGate/issues/32))
+- An approver on a compromised computer can be shown something false. Use separate computers for approvals. ([#45](https://github.com/WolframKluge/ActionGate/issues/45))
+- Without separate checkers: one process, one SQLite file, no high availability. ([#40](https://github.com/WolframKluge/ActionGate/issues/40))
+- With checkers: whoever takes over a checker's server can act on the cluster until its login is taken away. ([#20](https://github.com/WolframKluge/ActionGate/issues/20))
 - `auditWebhook` sends the record to monitoring. Without it, someone on the host can cut off the end unseen.
