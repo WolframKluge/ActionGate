@@ -6,7 +6,7 @@ Name: actiongate
 Version: %{ver}
 Release: 1
 Summary: Holds critical admin actions until the right people sign them
-License: Proprietary
+License: GPLv3+
 BuildArch: x86_64
 AutoReqProv: no
 Requires: util-linux shadow-utils systemd

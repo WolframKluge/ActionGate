@@ -18,7 +18,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "UNLICENSED",
+  "license": "GPL-3.0-or-later",
   "dependencies": {
     "@simplewebauthn/server": "^14.2.1"
   },

@@ -177,3 +177,7 @@ With three sites, keys are accepted at a checker's console (step 7 above). With 
 `duty` watches. Neither combines with anything else. Anyone can freeze, and two *other* people lift the freeze.
 Until a second engineer has enrolled, new keys work at once. After that, two engineers confirm each one, so
 **enrol two engineers first** in a real installation.
+
+## License
+
+[GPL-3.0-or-later](LICENSE). The pattern it follows, OSA SP-071, is CC BY-SA 4.0.
