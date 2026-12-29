@@ -24,7 +24,7 @@ test('Kubernetes behind the facade', { timeout: 100_000, skip: !BIN && 'set KUBE
   Object.assign(process.env, { KUBE_WEBHOOK_SECRET: 'w'.repeat(32) });
   const example = JSON.parse(readFileSync('gate.openshift.example.json', 'utf8').replaceAll('certs/', W + '/').replace('https://api.cluster.example:6443', DIRECT).replace('https://gate.example:4444', 'https://127.0.0.1:4444'));
   example.facades[0].webhook.mode = 'enforce'; const file = join(W, 'c.json'); writeFileSync(file, JSON.stringify(example));
-  const { loadConfig } = await import('../src/config.ts'), { Engine } = await import('../src/engine.ts'), { Store } = await import('../src/store.ts'), { facadeServer } = await import('../src/server.ts'), { guard, webhookServer } = await import('../src/kubernetes.ts');
+  const { loadConfig } = await import('../src/config.ts'), { Engine } = await import('../src/engine.ts'), { Store } = await import('../src/store.ts'), { facadeServer } = await import('../src/server.ts'), { guard, watchWebhook, webhookServer } = await import('../src/kubernetes.ts');
   const cfg = loadConfig(file), s = new Store(':memory:', 'ab'.repeat(32)), e = new Engine(cfg, s), f = cfg.facades[0], keys: Record<string, SoftKey> = {};
   for (const h of ['ana', 'ben', 'cy']) { const k = keys[h] = new SoftKey(); s.run('INSERT INTO holders VALUES(?,?,?)', h, h, '["requester","approver"]'); s.run(`INSERT INTO keys(id,holder,pubkey,counter,status,created) VALUES(?,?,?,0,'active',0)`, k.id, h, k.pub.toString('base64')); s.stampKey(k.id); }
   const fs = facadeServer(e, f).listen(4443, '127.0.0.1'), ws = webhookServer(e, f).listen(4444, '127.0.0.1'), check = guard(e, f); t.after(() => { for (const x of [fs, ws]) { x.close(); x.closeAllConnections(); } });
@@ -49,6 +49,33 @@ test('Kubernetes behind the facade', { timeout: 100_000, skip: !BIN && 'set KUBE
   });
   await t.test('the gate\'s own token opens nothing without a signed action', async () => {
     const r = await kubectl(DIRECT, readFileSync(join(W, 'gate-token'), 'utf8'), 'delete', 'ns', 'shop3', '--wait=false'); assert.ok(!r.ok); assert.match(r.out, /ActionGate/);
+  });
+  await t.test('an editor cannot take over a node, and an open namespace is reported', async () => {
+    const pod = JSON.stringify({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'take' }, spec: { hostPID: true, containers: [{ name: 'c', image: 'x', securityContext: { privileged: true } }], volumes: [{ name: 'h', hostPath: { path: '/' } }] } });
+    writeFileSync(join(W, 'pod.json'), pod); const make = () => alice('create', '-n', 'shop', '-f', join(W, 'pod.json'), '--dry-run=server');
+    await check(); const seen = () => s.get(`SELECT data FROM audit WHERE type='namespaces-without-pod-security' ORDER BY seq DESC LIMIT 1`).data as string; assert.match(seen(), /"shop"/);
+    const first = await make(); assert.ok(first.ok, first.out); // without Pod Security the cluster takes it
+    await must('label', 'ns', 'shop', 'pod-security.kubernetes.io/enforce=baseline'); const r = await make(); assert.ok(!r.ok); assert.match(r.out, /violates PodSecurity/);
+    await check(); assert.ok(!JSON.parse(seen()).now.includes('shop'));
+    assert.match((await alice('label', 'ns', 'shop', 'pod-security.kubernetes.io/enforce-')).out, /Held|forbidden/i); assert.ok(!(await make()).ok);
+  });
+  await t.test('somebody who is not named cannot put anything before the approvers', async () => {
+    const before = s.get('SELECT count(*) n FROM requests').n, r = await kubectl(GATE, 'nina-token', 'delete', 'ns', 'shop3', '--wait=false'); assert.ok(!r.ok); assert.match(r.out, /may not ask/); assert.equal(s.get('SELECT count(*) n FROM requests').n, before);
+  });
+  await t.test('many deletes one by one are noticed and held', async () => {
+    f.watch = { minutes: 10, alert: 3, hold: 6 }; // alice removed one object already, in the daily work
+    for (let i = 0; i < 7; i++) await must('create', 'configmap', `c${i}`, '-n', 'shop');
+    const got: boolean[] = []; for (let i = 0; i < 6; i++) got.push((await alice('delete', 'configmap', `c${i}`, '-n', 'shop')).ok);
+    assert.deepEqual(got, [true, true, true, true, true, false]); assert.ok(s.get(`SELECT 1 FROM audit WHERE type='many-removals' AND alert=1`)); assert.match(JSON.parse(last().subject).sentBy, /after 6 other removals/);
+    await signed('ana', 'ben'); assert.ok(!(await root('get', 'configmap', 'c5', '-n', 'shop')).ok);
+  });
+  await t.test('a removed webhook is back at once, and a new webhook of somebody else is reported', async () => {
+    const stop = watchWebhook(e, f, check); t.after(stop); await sleep(1500);
+    assert.ok((await mallory('delete', 'validatingwebhookconfiguration', 'actiongate')).ok); const at = Date.now();
+    while (!(await root('get', 'validatingwebhookconfiguration', 'actiongate')).ok) { assert.ok(Date.now() - at < 3000, 'still missing'); await sleep(50); }
+    console.log(`# webhook back within ${Date.now() - at} ms`); stop();
+    writeFileSync(join(W, 'm.json'), JSON.stringify({ apiVersion: 'admissionregistration.k8s.io/v1', kind: 'MutatingWebhookConfiguration', metadata: { name: 'theirs' }, webhooks: [{ name: 'x.theirs.example', admissionReviewVersions: ['v1'], sideEffects: 'None', failurePolicy: 'Ignore', clientConfig: { url: 'https://127.0.0.1:1/' }, rules: [{ apiGroups: ['nothing'], apiVersions: ['v1'], resources: ['nothing'], operations: ['CREATE'] }] }] }));
+    await must('create', '-f', join(W, 'm.json')); await check(); assert.ok(s.get(`SELECT 1 FROM audit WHERE type='admission-webhooks-changed' AND alert=1`));
   });
   await t.test('grant and undo', async () => {
     const r = await alice('create', 'clusterrolebinding', 'temp', '--clusterrole=view', '--user=eve'); assert.match(r.out, /Held/); const d = await signed('ana', 'ben'); assert.ok((await root('get', 'clusterrolebinding', 'temp')).ok);

@@ -4,6 +4,8 @@ export type Site = {
   publicUrl: string; nodes: Node[]; dns: string[]; ntp: string[]; caps: { hour: number; day: number };
   /** Codes of the first approvers' keys (at least two), and a collector for the record. */
   founders?: string[]; auditWebhook?: string;
+  /** Cluster groups whose members may ask for critical actions. Default: actiongate-requesters. */
+  requesterGroups?: string[];
   /** Name under which administrators reach the cluster from now on, and the networks from which the cluster calls the checkers. */
   gateName: string; clusterNets: string[]; adminPasswordHash: string;
   cluster: { name: string; api: string; webhookUrl: string; webhookMode: 'audit' | 'enforce'; caFile?: string; frontTokenFile?: string; openbaoTokenFile?: string };
@@ -19,6 +21,8 @@ const near = (s: Site, n: Node) => vaults(s).sort((a, b) => +(b.name === n.name)
 const tls = (d: Dirs, who: string) => ({ ca: `${d.etc}/ca.crt`, cert: `${d.etc}/${who}.crt`, key: `${d.etc}/${who}.key` });
 
 const caller = { method: 'POST', path: '/apis/authentication.k8s.io/v1/selfsubjectreviews', body: { apiVersion: 'authentication.k8s.io/v1', kind: 'SelfSubjectReview' }, user: 'status.userInfo.username' };
+/** Cluster administrators have the rights anyway. Everybody else needs to be in one of the named groups to ask. */
+const mayAsk = (s: Site) => ({ field: 'status.userInfo.groups', any: [...s.requesterGroups ?? ['actiongate-requesters'], 'system:masters', 'system:cluster-admins'] });
 const common = (s: Site, d: Dirs) => ({ name: s.cluster.name, kind: 'kubernetes', upstream: s.cluster.api, upstreamCaFile: `${d.etc}/cluster-ca.crt`, rulesFile: `${d.rules}/openshift.json` });
 
 export function checkerConfig(s: Site, n: Node, d = DIRS) {
@@ -34,7 +38,7 @@ export function frontConfig(s: Site, n: Node, d = DIRS) {
   const p = ports(s, n);
   return { publicUrl: s.publicUrl, listen: p.web, host: n.ip, ...(s.publicUrl.startsWith('https') && { tls: { cert: `${d.etc}/front.crt`, key: `${d.etc}/front.key` } }), db: `${d.data}/actiongate-front/front.db`, caps: s.caps, approvalTtlSeconds: 86400, allowSyncedPasskeys: false, auditWebhook: null,
     checkers: { urls: near(s, n).map(x => `https://${x.ip}:${ports(s, x).checker}`), tls: tls(d, 'front') },
-    facades: [{ ...common(s, d), listen: p.facade, host: n.ip, tls: { cert: `${d.etc}/front.crt`, key: `${d.etc}/front.key` }, credential: { type: 'bearer-file', path: `${d.etc}/front-token` }, caller }] };
+    facades: [{ ...common(s, d), listen: p.facade, host: n.ip, tls: { cert: `${d.etc}/front.crt`, key: `${d.etc}/front.key` }, credential: { type: 'bearer-file', path: `${d.etc}/front-token` }, caller: { ...caller, require: mayAsk(s) } }] };
 }
 export function baoConfig(s: Site, n: Node, d = DIRS) {
   const p = ports(s, n), t = tls(d, 'openbao'), at = (x: Node) => `https://${x.ip}:${ports(s, x).bao}`;

@@ -6,7 +6,7 @@ import { codeOf, describe, Refused, sha256, undoCall, undoRule, verifySignature 
 import type { Evidence, Outcome, Payload, Proposal, Role } from './action.ts';
 import { Bao, Conflict } from './bao.ts';
 import type { Running } from './kubernetes.ts';
-import { canonical, classify, fillPath, trim } from './rules.ts';
+import { canonical, classify, fillPath, removes, trim } from './rules.ts';
 import type { GateRule } from './rules.ts';
 
 type Freeze = { id: string; by: string; at: number; lifts: string[] };
@@ -112,8 +112,8 @@ export class Checker {
     const value = `${c.prefix ?? 'Bearer '}${v}`; this.#logins.set(f.name, { value, until: Date.now() + Math.min(5 * 60_000, (r.json.lease_duration || 300) * 500) });
     return { [c.header ?? 'authorization']: value };
   }
-  async own(f: Facade, method: string, path: string, body?: unknown) {
-    return fetch(f.upstream + path, { method, headers: { ...await this.login(f), accept: 'application/json', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+  async own(f: Facade, method: string, path: string, body?: unknown, signal = AbortSignal.timeout(10_000)) {
+    return fetch(f.upstream + path, { method, headers: { ...await this.login(f), accept: 'application/json', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual', signal });
   }
   async #look(f: Facade, rule: GateRule, params: Record<string, string>) {
     const out: Record<string, unknown> = {};
@@ -166,7 +166,10 @@ export class Checker {
       rule = undoRule(r, was.title); params = was.params;
     } else {
       let json: unknown; try { json = call.body ? JSON.parse(call.body) : undefined; } catch { /* describe() refuses it where it must be JSON */ }
-      const m = await classify(call.method, String(call.url).split('?')[0], json, f, (r, p) => this.#look(f, r, p));
+      const at = String(call.url).split('?')[0];
+      let m = await classify(call.method, at, json, f, (r, p) => this.#look(f, r, p));
+      // The front holds an allowed removal when one person sends many. Asking for signatures is never less safe.
+      if (m.kind === 'pass' && removes(f, call.method, at)) m = { kind: 'gate', rule: { ...f.default, method: call.method, path: at }, params: {} };
       if (m.kind !== 'gate') throw new Refused(m.kind === 'refuse' ? m.reason : 'this is not a critical action', 400);
       ({ rule, params } = m); snapshot = await this.#look(f, rule, params);
       if (sha256(canonical(snapshot)) !== told.snapshotHash) throw new Refused('the target changed after the request was signed');

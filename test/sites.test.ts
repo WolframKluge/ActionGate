@@ -104,6 +104,11 @@ test('three sites', { timeout: 110_000, skip: (!BIN || !BAO) && 'set KUBE_BIN an
     const u = e.undo(r.id, 'id-anna'); await sign('request', 'anna', u.id); assert.equal((await ends(u.id)).status, 'done', e.request(u.id).error); assert.ok(!await exists('ok1'));
     const direct = await kubectl(DIRECT, readFileSync(join(W, 'dc1', 'front-token'), 'utf8'), 'create', 'clusterrolebinding', 'x', '--clusterrole=view', '--user=eve'); assert.match(direct.out, /forbidden/i, 'the front itself has no rights');
   });
+  await t.test('a removal that is held because there were many runs through the checkers too', part(1), async () => {
+    fc.facades[0].watch = { minutes: 10, alert: 1, hold: 0 };
+    await must('create', 'configmap', 'gone', '-n', 'shop'); const r = await kubectl('https://127.0.0.1:27443', 'alice-token', '--tls-server-name', 'localhost', 'delete', 'configmap', 'gone', '-n', 'shop'); assert.match(r.out, /Held/);
+    const id = last().id; await sign('request', 'anna', id); await sign('approve', 'bernd', id); assert.equal((await ends(id)).status, 'done', e.request(id).error); assert.ok(!(await root('get', 'configmap', 'gone', '-n', 'shop')).ok); delete fc.facades[0].watch;
+  });
   await t.test('a hacked front gets nothing', part(1), async () => {
     paused = true; // Our own front holds still, so the attack is alone.
     const id = await held('evil'); await sign('request', 'anna', id); const b = bundle(id);

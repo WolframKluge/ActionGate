@@ -10,11 +10,12 @@ const { chromium } = createRequire(import.meta.url)('playwright') as any;
 
 const dir = mkdtempSync(join(tmpdir(), 'ag-')), shots = process.env.SHOTS, G = 'http://localhost:4100', K = 'http://localhost:4000';
 let bump = 0; // Each tab holds a copy of the key, and the gate refuses a copy whose counter lags.
-const env = { ...process.env, GATE_CONFIG: join(dir, 'c.json'), GATE_KEY: 'cd'.repeat(32), KEYCLOAK_GATE_SECRET: 'dev-only-secret', NODE_NO_WARNINGS: '1' };
-writeFileSync(env.GATE_CONFIG, JSON.stringify({ ...JSON.parse(readFileSync('gate.config.example.json', 'utf8')), db: join(dir, 'g.db') }));
+const env = { ...process.env, GATE_CONFIG: join(dir, 'c.json'), GATE_KEY: 'cd'.repeat(32), KEY_FILE: join(dir, 'gate.key'), NODE_NO_WARNINGS: '1' };
+const cfg = JSON.parse(readFileSync('gate.config.example.json', 'utf8')); cfg.facades[0].credential.keyFile = env.KEY_FILE;
+writeFileSync(env.GATE_CONFIG, JSON.stringify({ ...cfg, db: join(dir, 'g.db') }));
 
 test('Keycloak console behind the facade', { timeout: 110_000 }, async t => {
-  execFileSync('node', ['dev/keycloak-seed.mjs']);
+  execFileSync('node', ['dev/keycloak-seed.mjs'], { env });
   const srv = spawn('node', ['src/main.ts'], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise(r => srv.stdout.once('data', r)); await new Promise(r => setTimeout(r, 300));
   const browser = await chromium.launch(); t.after(async () => { await browser.close(); srv.kill(); });
@@ -28,7 +29,7 @@ test('Keycloak console behind the facade', { timeout: 110_000 }, async t => {
     return { ctx, page, async tabKey(p: any) { const n = await key(p); for (const x of (await c.send('WebAuthn.getCredentials', { authenticatorId: a })).credentials) await n.c.send('WebAuthn.addCredential', { authenticatorId: n.a, credential: { ...x, signCount: x.signCount + (bump += 100) } }); } };
   };
   const ana = await person('Ana', 'requester,approver'), ben = await person('Ben', 'requester,approver');
-  const token = async () => (await (await fetch(`${K}/realms/master/protocol/openid-connect/token`, { method: 'POST', body: new URLSearchParams({ grant_type: 'password', client_id: 'admin-cli', username: 'admin', password: 'admin' }) })).json() as any).access_token;
+  const KC = 'http://127.0.0.1:8080', token = async (at = K) => (await (await fetch(`${at}/realms/master/protocol/openid-connect/token`, { method: 'POST', body: new URLSearchParams({ grant_type: 'password', client_id: 'admin-cli', username: 'admin', password: 'admin' }) })).json() as any).access_token;
   const admin = async (path: string) => { const tok = await token(); return (await fetch(`${K}/admin/realms/acme${path}`, { headers: { authorization: `Bearer ${tok}` } })).json() as any; };
   const [u] = await admin('/users?username=user07&exact=true');
 
@@ -60,6 +61,21 @@ test('Keycloak console behind the facade', { timeout: 110_000 }, async t => {
     await tab.waitForSelector('text=Undo this'); await tab.click('text=Undo this'); await tab.click('text=Sign with your key'); await tab.waitForSelector('text=0 of 1 approvals');
     await ben.page.goto(tab.url()); await ben.page.click('text=Approve with your key'); await ben.page.waitForSelector('.st.done');
     const [back] = await admin('/users?username=user08&exact=true'); assert.equal(back.id, v.id); assert.equal((await admin(`/users/${v.id}/groups`))[0].path, '/finance'); await tab.close();
+  });
+  await t.test('no secret to read, and people without rights cannot ask', async () => {
+    const auth = { authorization: `Bearer ${await token()}` }, get = async (p: string) => (await fetch(`${K}/admin/realms/master/clients${p}`, { headers: auth })).json() as any;
+    const [c] = await get('?clientId=actiongate'); const found = (await get(`/${c.id}/client-secret`)).value ?? c.secret ?? 'none';
+    // Keycloak may still show a secret. It must not work: this client signs in with its private key only.
+    for (const u of [K, KC]) assert.ok(!(await fetch(`${u}/realms/master/protocol/openid-connect/token`, { method: 'POST', body: new URLSearchParams({ grant_type: 'client_credentials', client_id: 'actiongate', client_secret: found }) })).ok, 'a secret that an administrator reads is useless');
+    const [w] = await admin('/users?username=user09&exact=true'), set = await fetch(`${KC}/admin/realms/acme/users/${w.id}/reset-password`, { method: 'PUT', headers: { authorization: `Bearer ${await token(KC)}`, 'content-type': 'application/json' }, body: JSON.stringify({ type: 'password', value: 'pw', temporary: false }) });
+    assert.ok(set.ok, `set up: ${set.status}`);
+    const nobody = await (await fetch(`${K}/realms/acme/protocol/openid-connect/token`, { method: 'POST', body: new URLSearchParams({ grant_type: 'password', client_id: 'admin-cli', username: 'user09', password: 'pw' }) })).json() as any;
+    const r = await fetch(`${K}/admin/realms/acme/users/${w.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${nobody.access_token}` } }); assert.ok([401, 403].includes(r.status), String(r.status)); assert.equal(r.headers.get('x-actiongate-request'), null, 'nothing reaches the approvers');
+  });
+  await t.test('many removals in a row are held', async () => {
+    const auth = { authorization: `Bearer ${await token()}` }, out = async (n: number) => (await fetch(`${K}/admin/realms/acme/users/${(await admin(`/users?username=user${n}&exact=true`))[0].id}/logout`, { method: 'POST', headers: auth }));
+    const got: number[] = []; for (let n = 10; n < 30; n++) got.push((await out(n)).status); for (const n of [10, 11, 12, 13, 14, 15]) got.push((await out(n)).status);
+    assert.deepEqual([...got.slice(0, 25).filter(s => s !== 204), got[25]], [403], 'the 26th is held');
   });
   await t.test('freeze', async () => {
     await ben.page.click('text=Freeze everything'); await ben.page.waitForSelector('text=Critical actions are frozen'); await ben.page.goto(`${G}/#/`); if (shots) await ben.page.screenshot({ path: `${shots}/4-frozen.png` });

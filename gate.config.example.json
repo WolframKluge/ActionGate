@@ -11,12 +11,12 @@
     "listen": 4000,
     "upstream": "http://127.0.0.1:8080",
     "hook": true,
-    "caller": { "introspect": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token/introspect", "user": "username" },
-    "credential": { "type": "oauth", "tokenUrl": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token", "clientId": "actiongate", "env": "KEYCLOAK_GATE_SECRET" },
+    "caller": { "introspect": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token/introspect", "user": "username", "require": { "field": "realm_access.roles", "any": ["admin", "actiongate-request"] } },
+    "credential": { "type": "oauth", "tokenUrl": "http://127.0.0.1:8080/realms/master/protocol/openid-connect/token", "clientId": "actiongate", "keyFile": "keycloak-gate.key", "audience": "http://localhost:4000/realms/master" },
     "allow": [
       { "method": "POST", "path": "/realms/{realm}/protocol/openid-connect/{endpoint}" },
       { "method": "POST", "path": "/realms/{realm}/login-actions/{step}" },
-      { "method": "POST", "path": "/admin/realms/{realm}/users/{user}/logout" }
+      { "method": "POST", "path": "/admin/realms/{realm}/users/{user}/logout", "counted": true }
     ],
     "gate": [
       { "id": "disable-user", "containment": true, "label": "Disable a user", "method": "PUT", "path": "/admin/realms/{realm}/users/{user}", "approvals": 0, "overCapApprovals": 1,

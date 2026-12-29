@@ -7,7 +7,7 @@ import type { Duplex } from 'node:stream';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
 import type { Facade } from './config.ts';
 import { Engine, Refused } from './engine.ts';
-import { candidates } from './rules.ts';
+import { candidates, removes } from './rules.ts';
 import { id, sha256 } from './store.ts';
 
 const MAX_BODY = 2 * 1024 * 1024;
@@ -48,15 +48,23 @@ export function facadeServer(e: Engine, f: Facade) {
       // Our own session must never reach the system behind us.
       if (headers.cookie) { headers.cookie = noSession(headers.cookie); if (!headers.cookie) delete headers.cookie; }
       // Before anything is read with the gate's own rights, know who asks.
-      let sentBy = ''; const plain = safe && !candidates(method, path, f.gate).length;
-      if (!plain && !f.allow.some(a => candidates(method, path, [a]).length && !candidates(method, path, f.gate).length)) sentBy = await e.caller(f, headers, req.socket.remoteAddress ?? '?');
-      const m = await e.inspect(f, method, url, headers, text);
+      let who: Awaited<ReturnType<Engine['caller']>> | null = null; const ask = async () => who ??= await e.caller(f, headers, req.socket.remoteAddress ?? '?');
+      const plain = safe && !candidates(method, path, f.gate).length;
+      if (!plain && !f.allow.some(a => candidates(method, path, [a]).length && !candidates(method, path, f.gate).length)) await ask();
+      let m: Awaited<ReturnType<Engine['inspect']>> = await e.inspect(f, method, url, headers, text), note = '';
+      // Allowed removals are counted for each person. A dry run removes nothing; only Kubernetes knows that word.
+      if (m.kind === 'pass' && removes(f, method, path) && !(kube && /[?&]dryRun=All(&|$)/.test(url))) {
+        const n = e.removal(f, (await ask()).name);
+        if (n.hold) { m = { kind: 'gate', rule: { ...f.default, method, path: url }, params: {}, snapshot: {} }; note = `, after ${n.count - 1} other removals in ${n.minutes} minutes`; }
+      }
       if (m.kind === 'refuse') { e.s.audit('refused', { facade: f.name, method, url: url.slice(0, 300), reason: m.reason }, true); throw new Refused(`Refused: ${m.reason}`, 400); }
       if (m.kind === 'gate') {
+        const asker = await ask();
+        if (!asker.may) { e.s.audit('refused', { facade: f.name, method, url: url.slice(0, 300), who: asker.who, reason: 'may not ask for critical actions' }, true); throw new Refused('you may not ask for critical actions here', 403); }
         const isJson = () => { try { JSON.parse(text!); return true; } catch { return false; } };
         if (kube && text && !isJson()) { text = await e.readable(f, method, url, headers['content-type'] ?? '', raw); headers['content-type'] = 'application/json'; }
         else if (text && !Buffer.from(text, 'utf8').equals(raw)) throw new Refused('a critical action must have a text body', 415);
-        const h = e.hold(f, m.rule, m.params, { method, url, headers, body: text }, m.snapshot ?? {}, sentBy);
+        const h = e.hold(f, m.rule, m.params, { method, url, headers, body: text }, m.snapshot ?? {}, asker.who + note);
         if (req.headers['sec-fetch-mode'] === 'navigate') return void res.writeHead(303, { location: h.url }).end();
         const kubeStatus = kube && status(403, `Held by ActionGate: "${h.label}" needs a signature. Open ${h.url} - it runs from there, so do not send it again.`);
         return json(res, 403, { ...kubeStatus, error: 'actiongate_signature_required', errorMessage: `Held by ActionGate: "${h.label}" needs a security key. Open ${h.url}`, request: h.id, claim: h.claim, approvalUrl: h.url, statusUrl: `/__actiongate/requests/${h.id}` },

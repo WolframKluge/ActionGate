@@ -7,7 +7,7 @@ import { Unavailable } from './bao.ts';
 import { Checker } from './checker.ts';
 import { canonical } from './rules.ts';
 import { loadConfig } from './config.ts';
-import { guard, webhookServer } from './kubernetes.ts';
+import { guard, watchWebhook, webhookServer } from './kubernetes.ts';
 
 const cfg = loadConfig(process.env.CHECKER_CONFIG ?? '/etc/actiongate/checker.json'), own = cfg.checkerNode!, c = new Checker(cfg, own.name, own.lockStaleMs);
 const [cmd, arg] = process.argv.slice(2);
@@ -56,7 +56,7 @@ else {
   every(5000, () => c.flush());
   for (const f of cfg.facades) if (f.webhook) {
     const seen = new Map<string, unknown>(), host = { own: c.own.bind(c), running: () => c.running(), s: { meta: (k: string) => seen.get(k), setMeta: (k: string, v: unknown) => { seen.set(k, v); }, audit: c.audit.bind(c) } };
-    webhookServer(host, f).listen(f.webhook.listen, f.webhook.host ?? '127.0.0.1'); every(10_000, guard(host, f));
+    webhookServer(host, f).listen(f.webhook.listen, f.webhook.host ?? '127.0.0.1'); const g = guard(host, f); every(10_000, g); watchWebhook(host, f, g);
   }
 }
 if (cmd) await c.flush();

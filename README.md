@@ -24,11 +24,11 @@ A pilot that passes its own tests. **Not ready for production.**
 
 | Part | State |
 |---|---|
-| Gate with Keycloak | Tested with Keycloak 26.4.7 and its console |
+| Gate with Keycloak | Tested with Keycloak 26.4.7 and 26.8.4, and their console |
 | Gate with Kubernetes | Tested with plain Kubernetes 1.33. Not on OpenShift |
 | Three sites | Failure tests pass, all on one machine |
 | Server installation | Packages installed on AlmaLinux 9 without systemd, SELinux or firewalld. USB stick not tried |
-| Kimi and Opus pipeline | Written, not run yet |
+| Kimi and Opus pipeline | Run once; stopped at its step limit |
 | Other products | Not started: Entra ID, vCenter, AD, IPA, NetApp, NetBackup, Nutanix AHV, Zscaler |
 
 The work is tracked in [issues](https://github.com/WolframKluge/ActionGate/issues): `P1` first, `P2` before production, `P3` later; `agent` can go to the
@@ -51,16 +51,23 @@ In the example, disabling a user needs only the requester's own key. Deleting on
 deleting a realm needs two others and a 24-hour hold. Past 20 actions an hour or 60 a day, each action needs
 more approvals, counted over everybody's requests together.
 
+**Who may ask:** `caller.require` names the groups or roles whose members can send a critical action. Everybody else is
+refused before the approvers see anything.
+
+**Removals one by one:** a `DELETE` on the `allow` list, or an allow rule marked `counted`, is counted for each person.
+By default the 10th in 10 minutes raises `many-removals`, and after the 25th each one is held (`watch` sets other numbers).
+Each front counts for itself, and starts again after a restart.
+
 ## Try it
 
-Needs Node 22.19 or later, Java, and an unpacked [Keycloak](https://github.com/keycloak/keycloak/releases) (tested: 26.4.7).
+Needs Node 22.19 or later, Java, and an unpacked [Keycloak](https://github.com/keycloak/keycloak/releases) (tested: 26.4.7 and 26.8.4).
 
 ```sh
 npm install
 dev/keycloak-up.sh /path/to/keycloak &         # throw-away server, admin/admin
-node dev/keycloak-seed.mjs                      # demo realm "acme"
+node dev/keycloak-seed.mjs                      # demo realm "acme", and the gate's client with its key
 cp gate.config.example.json gate.config.json
-export GATE_KEY=$(openssl rand -hex 32) KEYCLOAK_GATE_SECRET=dev-only-secret   # keep GATE_KEY: it decrypts data/
+export GATE_KEY=$(openssl rand -hex 32)          # keep GATE_KEY: it decrypts data/
 npm start
 npm run invite -- "Ana" requester,approver      # in a second shell with the same variables; open the link
 npm run invite -- "Ben" requester,approver      # use another browser profile or device
@@ -71,6 +78,14 @@ Open Keycloak at <http://localhost:4000/admin>, and delete a user in the realm `
 
 Use a hardware security key, or a passkey that stays on one device. Passkeys that a cloud account copies are refused,
 unless you set `allowSyncedPasskeys`.
+
+**For your own Keycloak:**
+
+- Let the gate's client sign in with a private key (`keyFile`, client authentication "Signed JWT"), not with a secret.
+  A full administrator can read a secret through the facade, and then act as the gate.
+- On 26.8 or later, give that client the scope `kc-admin-api`, and add an audience mapper for it to `admin-cli` and
+  `security-admin-console`. `dev/keycloak-seed.mjs` shows both.
+- Let only the facade reach Keycloak's admin API, and take full admin rights from people.
 
 `npm test` attacks the gate with a software key. `npm run test:e2e` drives Keycloak's own console (needs Playwright).
 
@@ -86,12 +101,17 @@ use the same rules. The gate's own token opens nothing either, except for the si
 3. **Leave the webhook on `"mode": "audit"` for some weeks.** It then only warns. Look for `bypass-seen` in the record, and add
    the cluster's own operators to `trusted`. Enforcing too early can stop the cluster's controllers.
 4. Take `cluster-admin` from people. Give them `cluster-reader`, and `edit` in their own projects only. Do not bind `edit`
-   to the whole cluster: it can act as system service accounts.
+   to the whole cluster: it can act as system service accounts. Put those who may ask for critical actions in the group
+   `actiongate-requesters`. Nobody may keep rights on `validatingwebhookconfigurations` or `mutatingwebhookconfigurations`.
+   On plain Kubernetes, **label every ordinary namespace** `pod-security.kubernetes.io/enforce=baseline` (or `restricted`).
+   Without it, somebody with `edit` can start a privileged pod and take over a node. The gate reports unlabelled
+   namespaces, and does not block such pods itself. OpenShift limits them with its own security context constraints.
 5. Change to `"mode": "enforce"`. Keep one emergency certificate in a safe, and practise with it.
 
 People use `oc --server https://gate.example:4443`, with the token they have already. Held commands print a link, and run from
-there. Kubernetes does not let a webhook protect itself, so the gate checks every 10 seconds, raises an alert and puts
-it back. Shells in system namespaces, tokens of system accounts, impersonation and the nodes' own API are refused.
+there. Kubernetes does not let a webhook protect itself, so the gate watches it, raises an alert and puts it back
+within moments. That gap cannot be closed from inside the cluster. It also reports when another admission webhook
+appears or changes. Shells in system namespaces, tokens of system accounts, impersonation and the nodes' own API are refused.
 
 Tested with Kubernetes 1.33, its real controllers and `kubectl`: `KUBE_BIN=/dir/with/binaries npm run test:kube`. The three sites: `sudo -E BAO=/path/to/bao npm run test:sites`. **Not tested on
 OpenShift**: its own resources (projects, SCC, OAuth, machine configs), web console and operators need a test cluster.

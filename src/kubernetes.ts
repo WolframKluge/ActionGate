@@ -4,10 +4,11 @@ import https from 'node:https';
 import { readFileSync } from 'node:fs';
 import type { Facade } from './config.ts';
 import { canonical, candidates, globIs } from './rules.ts';
+import { sha256 } from './action.ts';
 
 export type Running = { facade: string; method: string; path: string };
 /** What the webhook needs from the program it runs in: the gate itself, or a checker. */
-export type Host = { own(f: Facade, method: string, path: string, body?: unknown): Promise<Response>; running(): Promise<Running | null>;
+export type Host = { own(f: Facade, method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response>; running(): Promise<Running | null>;
   s: { meta(k: string): any; setMeta(k: string, v: unknown): void; audit(type: string, data: object, alert?: boolean): void } };
 type Review = { uid: string; operation: string; name?: string; namespace?: string; subResource?: string; requestSubResource?: string; dryRun?: boolean; userInfo?: { username?: string };
   resource: { group: string; version: string; resource: string }; requestResource?: { group: string; version: string; resource: string } };
@@ -110,13 +111,30 @@ function reads(f: Facade) {
 }
 
 /** Kubernetes never asks a webhook about webhooks, so an administrator can remove ours. This notices, alerts and puts it back. */
+const WEBHOOKS = '/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations';
 export function guard(e: Host, f: Facade) {
-  const base = '/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations', want = webhookConfig(f); let down = false;
+  const base = WEBHOOKS, want = webhookConfig(f); let down = false, busy: Promise<void> | null = null, again = false;
+  const list = async (path: string) => { const r = await e.own(f, 'GET', path); if (!r.ok) throw new Error(`HTTP ${r.status}`); return (await r.json() as any).items as any[]; };
+  /** Says once what changed, not every few seconds. */
+  const note = (key: string, now: string[], type: string, first: boolean) => {
+    const before: string[] | undefined = e.s.meta(key); if (before && canonical(before) === canonical(now)) return;
+    e.s.setMeta(key, now); if (before || first) e.s.audit(type, { facade: f.name, now, before: before ?? [] }, true);
+  };
+  /** Other webhooks can change objects, and Kubernetes asks nobody about them. */
+  const others = async () => {
+    const all = (await Promise.all([base, base.replace('validating', 'mutating')].map(list))).flat().filter(x => x.metadata.name !== want.metadata.name);
+    note(`hooks:${f.name}`, all.map(x => `${x.metadata.name} ${sha256(canonical((x.webhooks ?? []).map((w: any) => [w.name, w.clientConfig?.url ?? w.clientConfig?.service, w.rules]))).slice(0, 12)}`).sort(), 'admission-webhooks-changed', false);
+  };
+  /** Without Pod Security, somebody who may only edit a namespace can take over a node. OpenShift limits that itself. */
+  const pods = async () => {
+    const open = (await list('/api/v1/namespaces')).filter(n => !/^kube-/.test(n.metadata.name) && !n.metadata.annotations?.['openshift.io/sa.scc.uid-range'] && !['baseline', 'restricted'].includes(n.metadata.labels?.['pod-security.kubernetes.io/enforce']) && n.metadata.name !== 'actiongate').map(n => n.metadata.name).sort();
+    note(`podsec:${f.name}`, open, 'namespaces-without-pod-security', open.length > 0);
+  };
   // The API server adds defaults, so compare only what we set.
   const covers = (have: any, w: any): boolean => Array.isArray(w) ? Array.isArray(have) && have.length === w.length && w.every((x, i) => covers(have[i], x)) || (!w.length && !have) : w && typeof w === 'object' ? !!have && Object.keys(w).every(k => covers(have[k], w[k])) : have === w;
   // A selector would quietly switch the webhook off for some objects.
   const narrowed = (h: any) => (h?.webhooks ?? []).some((x: any) => [x.namespaceSelector, x.objectSelector].some(s => s && canonical(s) !== '{}'));
-  return async () => {
+  const look = async () => {
     try {
       const r = await e.own(f, 'GET', `${base}/${want.metadata.name}`);
       if (r.status !== 404 && !r.ok) throw new Error(`HTTP ${r.status}`);
@@ -128,7 +146,25 @@ export function guard(e: Host, f: Facade) {
         if (!p.ok) throw new Error(`could not restore the webhook: HTTP ${p.status} ${(await p.text()).slice(0, 300)}`);
         e.s.setMeta(`webhook:${f.name}`, true);
       }
+      await others(); await pods();
       if (down) { down = false; e.s.audit('webhook-check-back', { facade: f.name }); }
     } catch (x: any) { if (!down) { down = true; e.s.audit('webhook-check-failed', { facade: f.name, error: x.message }, true); } }
   };
+  // The timer and the watch may both ask. One look at a time, and one more if something happened meanwhile.
+  return (): Promise<void> => {
+    if (busy) { again = true; return busy; }
+    return busy = (async () => { do { again = false; await look(); } while (again); })().finally(() => { busy = null; });
+  };
+}
+
+/** Hears about a change to our webhook at once, instead of at the next look. Returns a function that stops it. */
+export function watchWebhook(e: Host, f: Facade, check: () => Promise<void>) {
+  const stop = new AbortController(), path = `${WEBHOOKS}?watch=true&fieldSelector=${encodeURIComponent(`metadata.name=${f.webhook!.name}`)}&timeoutSeconds=300`;
+  (async () => {
+    while (!stop.signal.aborted) {
+      try { const r = await e.own(f, 'GET', path, undefined, AbortSignal.any([stop.signal, AbortSignal.timeout(310_000)])); if (r.ok) for await (const _ of r.body!) await check(); else await r.body?.cancel(); } catch { /* the timer still looks */ }
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  })();
+  return () => stop.abort();
 }

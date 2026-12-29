@@ -25,7 +25,8 @@ export type GateRule = {
   webhook?: boolean;
 };
 export type DenyRule = { method: string; path: string; reason: string; webhook?: boolean };
-export type AllowRule = { method: string; path: string };
+/** counted: this removes something, so calls to it are counted like a DELETE. */
+export type AllowRule = { method: string; path: string; counted?: boolean };
 export type Match = { kind: 'pass' } | { kind: 'refuse'; reason: string } |
   { kind: 'gate'; rule: GateRule; params: Record<string, string> };
 
@@ -67,6 +68,10 @@ export function candidates<T extends { method: string; path: string }>(method: s
     return params ? [{ rule, params }] : [];
   });
 }
+
+/** An allowed call that takes something away. Many of them in a row are held, one by one. */
+export const removes = (f: { allow: AllowRule[] }, method: string, path: string) =>
+  f.allow.some(a => (method === 'DELETE' || a.counted) && methodIs(a.method, method) && matchPath(a.path, path));
 
 export async function classify(method: string, path: string, body: unknown, f: { deny?: DenyRule[]; gate: GateRule[]; allow: AllowRule[]; default: Omit<GateRule, 'method' | 'path'> },
   read: (rule: GateRule, params: Record<string, string>) => Promise<Record<string, unknown>>): Promise<Match> {

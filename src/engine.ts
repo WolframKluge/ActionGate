@@ -1,5 +1,6 @@
 // The gate itself: requests, signatures, cap, hold, execution, undo, freeze.
 import { generateAuthenticationOptions } from '@simplewebauthn/server';
+import { createPrivateKey, randomUUID, sign as signWith } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Config, Facade } from './config.ts';
 import { describe, Refused, sha256, undoCall, undoRule, verifySignature } from './action.ts';
@@ -18,6 +19,9 @@ const HOUR = 3600_000, DRAFT_TTL = 15 * 60_000, MAX_DRAFTS = 500, CHALLENGE_TTL 
 export function rolesConflict(roles: Role[]): boolean {
   return new Set(roles.map(r => r === 'approver' ? 'requester' : r)).size > 1;
 }
+
+const field = (o: any, path: string) => path.split('.').reduce((a: any, k) => a?.[k], o);
+const allowedToAsk = (c: Facade['caller'], answer: unknown) => !c.require || [field(answer, c.require.field) ?? []].flat().some(x => c.require!.any.includes(String(x)));
 
 export class Engine {
   cfg: Config & { hash: string }; s: Store; rpID: string; origin: string;
@@ -46,16 +50,31 @@ export class Engine {
     if (c.type === 'bearer-file') return { authorization: `Bearer ${readFileSync(c.path, 'utf8').trim()}` };
     const t = this.#tokens.get(f.name);
     if (t && t.until > Date.now()) return { authorization: `Bearer ${t.value}` };
-    const r = await fetch(c.tokenUrl, { method: 'POST', signal: AbortSignal.timeout(10_000), body: new URLSearchParams({ grant_type: 'client_credentials', client_id: c.clientId, client_secret: process.env[c.env]! }) });
+    const r = await fetch(c.tokenUrl, { method: 'POST', signal: AbortSignal.timeout(10_000), body: new URLSearchParams({ grant_type: 'client_credentials', ...this.#client(c) }) });
     if (!r.ok) throw new Refused(`the gate could not sign in to ${f.name}`, 502);
     const j = await r.json() as any;
     this.#tokens.set(f.name, { value: j.access_token, until: Date.now() + Math.max(0, (j.expires_in ?? 60) - 15) * 1000 });
     return { authorization: `Bearer ${j.access_token}` };
   }
+  /** How the gate proves who it is to the sign-in service (RFC 7523 with a key). */
+  #client(c: Extract<Facade['credential'], { type: 'oauth' }>): Record<string, string> {
+    if (!c.keyFile) return { client_id: c.clientId, client_secret: process.env[c.env!]! };
+    const now = Math.floor(Date.now() / 1000), part = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const body = `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ iss: c.clientId, sub: c.clientId, aud: c.audience ?? c.tokenUrl, jti: randomUUID(), iat: now, exp: now + 60 })}`;
+    return { client_id: c.clientId, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', client_assertion: `${body}.${signWith('sha256', Buffer.from(body), createPrivateKey(readFileSync(c.keyFile))).toString('base64url')}` };
+  }
+  /** Removals by one person that passed without approval, in the last minutes. */
+  #removed = new Map<string, number[]>();
+  removal(f: Facade, who: string) {
+    const w = f.watch ?? { minutes: 10, alert: 10, hold: 25 }, key = `${f.name} ${who}`, now = Date.now();
+    const list = [...(this.#removed.get(key) ?? []).filter(at => at > now - w.minutes * 60_000), now].slice(-w.hold - 1); this.#removed.set(key, list);
+    if (list.length === w.alert) this.s.audit('many-removals', { facade: f.name, who, count: list.length, minutes: w.minutes }, true);
+    return { hold: list.length > w.hold, count: list.length, minutes: w.minutes };
+  }
   async running() { return this.current; }
   /** A call with the gate's own credential, for its own upkeep. */
-  async own(f: Facade, method: string, path: string, body?: unknown) {
-    return fetch(f.upstream + path, { method, headers: { ...await this.#auth(f, {}), accept: 'application/json', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+  async own(f: Facade, method: string, path: string, body?: unknown, signal = AbortSignal.timeout(10_000)) {
+    return fetch(f.upstream + path, { method, headers: { ...await this.#auth(f, {}), accept: 'application/json', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual', signal });
   }
   async #snapshot(f: Facade, rule: GateRule, params: Record<string, string>, caller: Record<string, string>) {
     const out: Record<string, unknown> = {};
@@ -67,21 +86,20 @@ export class Engine {
     return out;
   }
 
-  /** Who sent the call, according to the system itself. */
+  /** Who sent the call, according to the system itself, and whether they may ask for critical actions. */
   async caller(f: Facade, headers: Record<string, string>, ip: string) {
     const c = f.caller, own = Object.fromEntries(['authorization', 'cookie'].flatMap(h => headers[h] ? [[h, headers[h]]] : []));
     const bearer = /^Bearer (\S+)$/i.exec(headers.authorization ?? '')?.[1];
     if ('introspect' in c) {
-      const o = f.credential as { clientId: string; env: string };
-      const r = bearer ? await fetch(c.introspect, { method: 'POST', body: new URLSearchParams({ token: bearer, client_id: o.clientId, client_secret: process.env[o.env]! }), redirect: 'manual', signal: AbortSignal.timeout(10_000) }) : null;
+      const r = bearer ? await fetch(c.introspect, { method: 'POST', body: new URLSearchParams({ token: bearer, ...this.#client(f.credential as any) }), redirect: 'manual', signal: AbortSignal.timeout(10_000) }) : null;
       const j = r?.ok ? await r.json().catch(() => null) as any : null;
       if (j?.active !== true || !j[c.user]) throw new Refused(`sign in to ${f.name} first`, 401);
-      return `${j[c.user]} from ${ip}`;
+      return { who: `${j[c.user]} from ${ip}`, name: String(j[c.user]), may: allowedToAsk(c, j) };
     }
     const r = Object.keys(own).length ? await fetch(f.upstream + c.path, { method: c.method, headers: { ...own, accept: 'application/json', 'content-type': 'application/json' }, body: c.body === undefined ? undefined : JSON.stringify(c.body), redirect: 'manual', signal: AbortSignal.timeout(10_000) }) : null;
-    const user = r?.ok ? c.user.split('.').reduce((a: any, k) => a?.[k], await r.json().catch(() => null)) : null;
+    const j = r?.ok ? await r.json().catch(() => null) as any : null, user = field(j, c.user);
     if (!user) throw new Refused(`sign in to ${f.name} first`, 401);
-    return `${user} from ${ip}`;
+    return { who: `${user} from ${ip}`, name: String(user), may: allowedToAsk(c, j) };
   }
 
   /**
