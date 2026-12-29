@@ -2,6 +2,8 @@
 export type Node = { name: string; ip: string; roles: ('vault' | 'front')[]; gateway: string; netmask: string; disk: string; mac: string };
 export type Site = {
   publicUrl: string; nodes: Node[]; dns: string[]; ntp: string[]; caps: { hour: number; day: number };
+  /** Codes of the first approvers' keys (at least two), and a collector for the record. */
+  founders?: string[]; auditWebhook?: string;
   /** Name under which administrators reach the cluster from now on, and the networks from which the cluster calls the checkers. */
   gateName: string; clusterNets: string[]; adminPasswordHash: string;
   cluster: { name: string; api: string; webhookUrl: string; webhookMode: 'audit' | 'enforce'; caFile?: string; frontTokenFile?: string; openbaoTokenFile?: string };
@@ -21,9 +23,9 @@ const common = (s: Site, d: Dirs) => ({ name: s.cluster.name, kind: 'kubernetes'
 
 export function checkerConfig(s: Site, n: Node, d = DIRS) {
   const p = ports(s, n);
-  return { publicUrl: s.publicUrl, listen: 0, db: '', caps: s.caps, approvalTtlSeconds: 86400,
-    checkerNode: { name: n.name, listen: p.checker, host: n.ip, tls: tls(d, 'checker'), fronts: ['front'], ...(s.lockStaleMs && { lockStaleMs: s.lockStaleMs }) },
-    bao: { urls: near(s, n).map(x => `https://${x.ip}:${ports(s, x).bao}`), tls: tls(d, 'checker'), role: 'checker', mount: 'actiongate' },
+  return { publicUrl: s.publicUrl, listen: 0, db: '', caps: s.caps, approvalTtlSeconds: 86400, ...(s.auditWebhook && { auditWebhook: s.auditWebhook }),
+    checkerNode: { name: n.name, listen: p.checker, host: n.ip, tls: tls(d, 'checker'), fronts: ['front'], founders: s.founders ?? [], ...(s.lockStaleMs && { lockStaleMs: s.lockStaleMs }) },
+    bao: { urls: near(s, n).map(x => `https://${x.ip}:${ports(s, x).bao}`), tls: tls(d, 'checker'), role: `checker-${n.name}`, mount: 'actiongate' },
     facades: [{ ...common(s, d), listen: 0, credential: { type: 'bao', path: 'kubernetes/creds/actiongate', body: { kubernetes_namespace: 'actiongate', ttl: '10m' }, field: 'service_account_token' },
       webhook: { mode: s.cluster.webhookMode, name: 'actiongate', listen: p.webhook, host: n.ip, url: s.cluster.webhookUrl, caFile: `${d.etc}/ca.crt`, tls: tls(d, 'checker'), env: 'KUBE_WEBHOOK_SECRET', user: 'system:serviceaccount:actiongate:actiongate',
         trusted: ['system:apiserver', 'system:kube-controller-manager', 'system:kube-scheduler', 'system:node:*', 'system:serviceaccount:kube-system:*', 'system:serviceaccount:openshift-*', 'system:serviceaccount:actiongate:openbao'] } }] };

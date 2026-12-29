@@ -13,7 +13,7 @@ if role vault; then
   put openbao.hcl root 644 /etc/openbao
   put openbao.crt root 644 $E; put openbao.key openbao 400 $E
   put checker.crt root 644 $E; put checker.key actiongate-checker 400 $E
-  put checker.json root 644 $E; put checker.env root 600 $E
+  put checker.json root 644 $E; put checker.env root 600 $E; put checkers root 644 $E
   # Only the first server has this one. It is needed once, and openbao-setup deletes it.
   [ ! -e "$P/openbao-token" ] || put openbao-token root 600 $E
   echo "export BAO_ADDR=$(sed -n 's/^api_addr = "\(.*\)"/\1/p' "$P/openbao.hcl") BAO_CACERT=$E/ca.crt" > /etc/profile.d/openbao.sh

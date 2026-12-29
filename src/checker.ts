@@ -1,8 +1,9 @@
 // The checker. It trusts nobody: not the front, not its database, not its own neighbours.
 // It knows its own rules and approvers, checks each signature, claims the action in OpenBao so that it runs once, and runs it.
 import type { Config, Facade } from './config.ts';
-import { describe, Refused, sha256, undoCall, undoRule, verifySignature } from './action.ts';
-import type { Evidence, Outcome, Payload, Role } from './action.ts';
+import { randomBytes } from 'node:crypto';
+import { codeOf, describe, Refused, sha256, undoCall, undoRule, verifySignature } from './action.ts';
+import type { Evidence, Outcome, Payload, Proposal, Role } from './action.ts';
 import { Bao, Conflict } from './bao.ts';
 import type { Running } from './kubernetes.ts';
 import { canonical, classify, fillPath, trim } from './rules.ts';
@@ -12,20 +13,57 @@ type Freeze = { id: string; by: string; at: number; lifts: string[] };
 type State = { freeze: Freeze | null; frozenBefore: string[]; usage: Record<string, { at: number; id: string }[]>; running: (Running & { id: string; node: string; at: number }) | null };
 type Run = { status: 'running' | 'done' | 'failed' | 'unknown'; subject?: string; body?: string | null; snapshot?: Record<string, unknown>; node: string; at: number; finished?: number; error?: string; http?: number; response?: Outcome['response']; undoneBy?: string };
 export type Approver = { id: string; name: string; roles: Role[]; keys: { id: string; pubkey: string }[] };
+type Pending = { p: Proposal; at: number; state: 'open' | 'done' | 'rejected'; evidence: Evidence[] };
+type Admissions = { records: { p: Proposal; evidence: Evidence[] }[]; revoked: { key: string; after: number }[] };
 export type Bundle = { subject: string; body: string | null; accept?: string; evidence: Evidence[] };
 
+const PROPOSAL_LIFE = 24 * 3600_000, MAX_OPEN = 100;
 const HOUR = 3600_000, SEND_TIMEOUT = 30_000, START_WITHIN = 10_000;
 /** A lock this old belongs to a checker that died. It is longer than a live one can take. */
 export const LOCK_STALE = 60_000;
 const EMPTY: State = { freeze: null, frozenBefore: [], usage: {}, running: null };
+function add(list: Approver[], p: Proposal) {
+  let a = list.find(x => x.id === p.id);
+  if (!a) list.push(a = { id: p.id, name: p.name, roles: p.roles, keys: [] });
+  if (!a.keys.some(k => k.id === p.key.id)) a.keys.push(p.key);
+}
 
 export class Checker {
   cfg: Config; bao: Bao; node: string; origin: string; stale: number;
   #logins = new Map<string, { value: string; until: number }>();
+  #founders = new Map<string, Proposal>(); #cache: { of: string; list: Approver[] } | null = null;
+  #run = randomBytes(8).toString('hex'); #seq = 0; #last = ''; #unsent: string[] = []; #sending: Promise<void> | null = null;
   constructor(cfg: Config, node: string, stale = LOCK_STALE) { this.cfg = cfg; this.bao = new Bao(cfg.bao!); this.node = node; this.origin = new URL(cfg.publicUrl).origin; this.stale = stale; }
 
-  /** The record goes to standard output, one JSON line each, for the system journal and from there to monitoring. */
-  audit(type: string, data: object, alert = false) { console.log(JSON.stringify({ at: new Date().toISOString(), node: this.node, type, alert, ...data })); }
+  /** The record: one JSON line each, chained so that a removed or changed line shows. A copy goes to a collector outside this server. */
+  audit(type: string, data: object, alert = false) {
+    const body = { ...data, at: new Date().toISOString(), node: this.node, type, alert, run: this.#run, seq: ++this.#seq, prev: this.#last };
+    this.#last = sha256(canonical(JSON.parse(JSON.stringify(body))));
+    const line = JSON.stringify({ ...body, hash: this.#last }); console.log(line);
+    if (this.cfg.auditWebhook) { this.#unsent.push(line); if (this.#unsent.length > 10_000) this.#unsent.shift(); void this.flush(); }
+  }
+  flush(): Promise<void> {
+    if (!this.cfg.auditWebhook || !this.#unsent.length) return this.#sending ?? Promise.resolve();
+    return this.#sending ??= (async () => {
+      try {
+        while (this.#unsent.length) {
+          const r = await fetch(this.cfg.auditWebhook!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: this.#unsent[0], signal: AbortSignal.timeout(5000) });
+          if (!r.ok) break; this.#unsent.shift();
+        }
+      } catch { /* tried again with the next line, or by the timer */ } finally { this.#sending = null; }
+    })();
+  }
+  /** All checkers must work by the same rules. Somebody who weakens one server shows up here. */
+  async compare() {
+    const mine = sha256(canonical({ facades: this.cfg.facades.map(f => ({ name: f.name, deny: f.deny ?? [], allow: f.allow, gate: f.gate, default: f.default, webhook: f.webhook?.mode ?? null })), caps: this.cfg.caps, founders: [...this.cfg.checkerNode!.founders ?? []].sort() }));
+    for (let i = 0; i < 5; i++) {
+      const s = await this.bao.get<{ nodes: Record<string, string> }>('config'), nodes = s?.data.nodes ?? {};
+      const others = Object.entries(nodes).filter(([n, h]) => n !== this.node && h !== mine).map(([n]) => n);
+      if (others.length) this.audit('rules-differ', { from: others }, true);
+      if (nodes[this.node] === mine) return;
+      try { await this.bao.put('config', { nodes: { ...nodes, [this.node]: mine } }, s?.version ?? 0); return; } catch (e) { if (!(e instanceof Conflict)) throw e; }
+    }
+  }
 
   // ---- Shared state ---------------------------------------------------------------------------
   async state(patience?: number) { const s = await this.bao.get<State>('state', patience); return { data: s?.data ?? structuredClone(EMPTY), version: s?.version ?? 0 }; }
@@ -37,7 +75,32 @@ export class Checker {
     }
     throw new Refused('too busy, try again', 503);
   }
-  async approvers(): Promise<Approver[]> { return (await this.bao.get<{ list: Approver[] }>('approvers'))?.data.list ?? []; }
+
+  // ---- Who may sign ---------------------------------------------------------------------------
+  // Nothing in OpenBao is believed just because it is there. The first people are named in this server's own settings.
+  // Everybody else is there because two of those already in signed for them, and every checker checks that itself.
+  async approvers(): Promise<Approver[]> {
+    for (const code of this.cfg.checkerNode!.founders ?? []) if (!this.#founders.has(code)) {
+      const p = (await this.bao.get<Pending>(`proposals/${code}`))?.data.p; if (p && codeOf(p) === code) this.#founders.set(code, p);
+    }
+    const doc = (await this.bao.get<Admissions>('approvers'))?.data ?? { records: [], revoked: [] }, of = canonical([[...this.#founders.keys()], doc]);
+    if (this.#cache?.of === of) return this.#cache.list;
+    const list: Approver[] = [];
+    for (const p of this.#founders.values()) add(list, p);
+    for (const [n, rec] of doc.records.entries()) {
+      const gone = new Set(doc.revoked.filter(x => x.after <= n).map(x => x.key)), signers = new Set<string>();
+      for (const e of rec.evidence) { const who = await this.#vouches(e, rec.p, list.map(a => ({ ...a, keys: a.keys.filter(k => !gone.has(k.id)) }))); if (who) signers.add(who); }
+      if (signers.size >= 2) add(list, rec.p);
+    }
+    const revoked = new Set(doc.revoked.map(x => x.key)), now = list.map(a => ({ ...a, keys: a.keys.filter(k => !revoked.has(k.id)) })).filter(a => a.keys.length);
+    this.#cache = { of, list: now }; return now;
+  }
+  async #vouches(e: Evidence, p: Proposal, list: Approver[]): Promise<string | null> {
+    try {
+      const { who, p: signed } = await this.#signer(e, list), code = codeOf(p);
+      return signed.type === 'confirm-key' && signed.holder === who.id && who.id !== p.id && who.roles.includes('approver') && signed.items.some(i => i.id === code && i.digest === code) ? who.id : null;
+    } catch { return null; }
+  }
 
   // ---- Logins and reads -----------------------------------------------------------------------
   facade(name: string): Facade { const f = this.cfg.facades.find(f => f.name === name); if (!f) throw new Refused(`no facade ${name}`, 404); return f; }
@@ -198,24 +261,66 @@ export class Checker {
   // ---- For the front and the webhook ------------------------------------------------------------
   async status() {
     const [{ data }, approvers] = await Promise.all([this.state(3000), this.approvers()]), now = Date.now();
-    return { node: this.node, freeze: data.freeze, approvers, usage: Object.fromEntries(Object.entries(data.usage).map(([k, l]) => [k, { hour: l.filter(u => u.at > now - HOUR).length, day: l.filter(u => u.at > now - 24 * HOUR).length }])) };
+    return { node: this.node, freeze: data.freeze, approvers, proposals: await this.waiting(), usage: Object.fromEntries(Object.entries(data.usage).map(([k, l]) => [k, { hour: l.filter(u => u.at > now - HOUR).length, day: l.filter(u => u.at > now - 24 * HOUR).length }])) };
   }
   async running(): Promise<Running | null> { const l = (await this.state(3500)).data.running; return l && Date.now() - l.at < this.stale ? l : null; }
-  /** Somebody registered a key at the front. It counts for nothing until it is accepted at a checker. */
-  async propose(p: { id: string; name: string; roles: Role[]; key: { id: string; pubkey: string } }) {
-    if (!/^[\w-]{4,40}$/.test(p.id) || !/^[\w-]{10,400}$/.test(p.key?.id) || typeof p.name !== 'string' || p.name.length > 80 || (await this.bao.list('proposals')).length > 100) throw new Refused('proposal refused', 400);
-    try { await this.bao.put(`proposals/${sha256(p.key.id).slice(0, 16)}`, { id: p.id, name: p.name, roles: p.roles, key: { id: p.key.id, pubkey: p.key.pubkey } }, 0); } catch (e) { if (!(e instanceof Conflict)) throw e; }
-    this.audit('key-proposed', { name: p.name, roles: p.roles, fingerprint: sha256(p.key.pubkey).slice(0, 16) }, true);
+  /** Somebody registered a key at the front. It counts for nothing until two approvers have signed for it. */
+  async propose(p: Proposal) {
+    if (!/^[\w-]{4,40}$/.test(p.id) || !/^[\w-]{10,400}$/.test(p.key?.id) || typeof p.name !== 'string' || !p.name || p.name.length > 80 || typeof p.key.pubkey !== 'string' || p.key.pubkey.length > 2000
+      || !Array.isArray(p.roles) || !p.roles.length || p.roles.some(r => !['requester', 'approver', 'engineer', 'duty'].includes(r))) throw new Refused('proposal refused', 400);
+    const clean: Proposal = { id: p.id, name: p.name, roles: p.roles, key: { id: p.key.id, pubkey: p.key.pubkey } }, code = codeOf(clean);
+    if (!this.cfg.checkerNode!.founders?.includes(code)) await this.#openList(open => { if (!(code in open) && Object.keys(open).length >= MAX_OPEN) throw new Refused('too many keys are waiting', 429); open[code] = Date.now(); });
+    try { await this.bao.put(`proposals/${code}`, { p: clean, at: Date.now(), state: 'open', evidence: [] }, 0); } catch (e) { if (!(e instanceof Conflict)) throw e; }
+    this.audit('key-proposed', { name: p.name, roles: p.roles, code }, true);
   }
-  async accept(code: string) {
-    const p = (await this.bao.get(`proposals/${code}`))?.data; if (!p) throw new Refused('no such proposal', 404);
-    const now = await this.bao.get<{ list: Approver[] }>('approvers'), list = now?.data.list ?? []; let a = list.find(x => x.id === p.id);
-    if (a && (a.name !== p.name || canonical([...a.roles].sort()) !== canonical([...p.roles].sort()))) throw new Refused('a person with this number exists, with another name or other roles');
-    if (!a) list.push(a = { id: p.id, name: p.name, roles: p.roles, keys: [] }); if (!a.keys.some(k => k.id === p.key.id)) a.keys.push(p.key);
-    await this.bao.put('approvers', { list }, now?.version ?? 0); this.audit('approver-key-added', { name: p.name, roles: p.roles }, true); return a;
+  /** The list of waiting keys. Old ones drop out, so it cannot fill up for good. */
+  async #openList(f: (open: Record<string, number>) => void) {
+    for (let i = 0; i < 20; i++) {
+      const s = await this.bao.get<{ open: Record<string, number> }>('open-proposals'), open = Object.fromEntries(Object.entries(s?.data.open ?? {}).filter(([, at]) => at > Date.now() - PROPOSAL_LIFE));
+      f(open);
+      try { await this.bao.put('open-proposals', { open }, s?.version ?? 0); return; } catch (e) { if (!(e instanceof Conflict)) throw e; await new Promise(r => setTimeout(r, Math.random() * 60 * (i + 1))); }
+    }
+    throw new Refused('too busy, try again', 503);
   }
+  async waiting() {
+    const open = (await this.bao.get<{ open: Record<string, number> }>('open-proposals'))?.data.open ?? {}, out: (Proposal & { code: string; at: number; signed: string[] })[] = [], list = await this.approvers();
+    for (const [code, at] of Object.entries(open)) {
+      if (at <= Date.now() - PROPOSAL_LIFE) continue;
+      const x = (await this.bao.get<Pending>(`proposals/${code}`))?.data; if (!x || x.state !== 'open') continue;
+      out.push({ ...x.p, code, at, signed: x.evidence.flatMap(e => list.find(a => a.keys.some(k => k.id === e.response?.id))?.id ?? []) });
+    }
+    return out;
+  }
+  async #pending(e: Evidence, type: 'confirm-key' | 'refuse-key') {
+    const { who, p } = await this.#signer(e, await this.approvers()), code = String(p.items?.[0]?.id);
+    if (p.type !== type || p.holder !== who.id || p.items.length !== 1 || p.items[0].digest !== code || !/^[0-9a-f]{64}$/.test(code)) throw new Refused('this signature is for something else');
+    if (!who.roles.includes('approver')) throw new Refused(`${who.name} may not decide about keys`);
+    const x = await this.bao.get<Pending>(`proposals/${code}`); if (!x || x.data.state !== 'open' || x.data.at <= Date.now() - PROPOSAL_LIFE || codeOf(x.data.p) !== code) throw new Refused('this key is not waiting', 404);
+    return { who, code, x };
+  }
+  async #close(code: string, data: Pending, version: number) { await this.bao.put(`proposals/${code}`, data, version); if (data.state !== 'open') await this.#openList(o => { delete o[code]; }); }
+  async confirm(e: Evidence): Promise<{ added: boolean }> {
+    const { who, code, x } = await this.#pending(e, 'confirm-key'), p = x.data.p;
+    if (who.id === p.id) throw new Refused('somebody else has to confirm this key');
+    const now = await this.bao.get<Admissions>('approvers'), doc = now?.data ?? { records: [], revoked: [] }, list = await this.approvers();
+    if (doc.revoked.some(r => r.key === p.key.id)) throw new Refused('this key was removed before');
+    if (list.some(a => (a.id === p.id) !== (a.name === p.name) || (a.id === p.id && canonical([...a.roles].sort()) !== canonical([...p.roles].sort())))) throw new Refused('this name or number is taken, with other details');
+    const evidence = [e];
+    for (const old of x.data.evidence) { const signer = await this.#vouches(old, p, list); if (signer && signer !== who.id) evidence.push(old); }
+    const added = evidence.length >= 2;
+    if (added) await this.bao.put('approvers', { ...doc, records: [...doc.records, { p, evidence }] }, now?.version ?? 0);
+    await this.#close(code, { ...x.data, evidence, state: added ? 'done' : 'open' }, x.version);
+    this.audit(added ? 'approver-key-added' : 'approver-key-signed', { name: p.name, roles: p.roles, by: who.name }, true);
+    return { added };
+  }
+  async refuse(e: Evidence) {
+    const { who, code, x } = await this.#pending(e, 'refuse-key');
+    await this.#close(code, { ...x.data, state: 'rejected' }, x.version); this.audit('approver-key-refused', { name: x.data.p.name, by: who.name }, true);
+  }
+  /** Removing only ever takes rights away, so the server's console is enough. */
   async revoke(name: string) {
-    const now = await this.bao.get<{ list: Approver[] }>('approvers'); if (!now?.data.list.some(a => a.name === name)) throw new Refused('no such person', 404);
-    await this.bao.put('approvers', { list: now.data.list.filter(a => a.name !== name) }, now.version); this.audit('approver-removed', { name }, true);
+    const a = (await this.approvers()).find(a => a.name === name); if (!a) throw new Refused('no such person', 404);
+    const now = await this.bao.get<Admissions>('approvers'), doc = now?.data ?? { records: [], revoked: [] };
+    await this.bao.put('approvers', { ...doc, revoked: [...doc.revoked, ...a.keys.map(k => ({ key: k.id, after: doc.records.length }))] }, now?.version ?? 0); this.audit('approver-removed', { name }, true);
   }
 }

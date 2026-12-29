@@ -148,10 +148,16 @@ The sticks and `out/` hold secrets. Wipe the sticks afterwards and lock away `ou
     actiongate-openbao-setup https://api.ocp.example.internal:6443
     BAO_TOKEN=... bao token revoke -self    # the root token is not needed again
 
-**7. People.** On the front: `sudo actiongate-front invite "Ana Ruiz" requester,approver`. After they have registered their key, at a checker: `sudo actiongate-checker proposals`, compare, then `accept CODE`.
+**7. People.** On the front: `sudo actiongate-front invite "Ana Ruiz" requester,approver`, and they register their security key.
+
+- **The first two approvers:** `sudo actiongate-checker proposals` shows each waiting key with its code. Compare it with the code the person saw, put both codes into `checkerNode.founders` in `/etc/actiongate/checker.json` on **all three** servers, and restart `actiongate-checker`.
+- **Everyone after that:** two approvers sign for the key in the approval console, under *People and keys*. Every checker verifies both signatures itself, so writing a name into OpenBao adds nobody.
+- Waiting keys expire after 24 hours. `sudo actiongate-checker revoke "Name"` removes a person.
 
 **8. Watch, then switch on.** Read the warnings with `journalctl -u actiongate-checker`. When only expected ones are left, set `webhook.mode` to `enforce` in `/etc/actiongate/checker.json` on all three servers and restart `actiongate-checker`.
 
+**The record:** each checker writes chained lines to its journal. Set `auditWebhook` in `site.json` to send a copy to a collector outside these servers, and alert on `"alert":true`. `actiongate-checker verify-record < record.jsonl` shows removed or changed lines. `rules-differ` means that one server works by other rules than the rest.
+**A server somebody else may control:** on a healthy server, `actiongate-cutoff NAME`, then follow the steps at the top of that script.
 **Update:** one site at a time. `rpm -U` the new package, check `systemctl status`, go on with the next.
 **After a restart** a person types the disk passphrase and three OpenBao keys. The two other sites carry on meanwhile.
 **A dead server:** write its stick again from the same `out/` folder, remove the old one with `bao operator raft remove-peer NAME`, install, unseal. Practise this once: it has not been tried yet.
@@ -172,7 +178,7 @@ The code goes to Requesty and the model providers. The agents can run commands o
 
 ## Roles
 
-With three sites, keys are accepted at a checker's console (step 7 above). With one gate:
+With three sites, two approvers sign for each new key (step 7 above). With one gate:
 `requester` and `approver` can go together, but nobody approves their own request. `engineer` confirms new keys, and
 `duty` watches. Neither combines with anything else. Anyone can freeze, and two *other* people lift the freeze.
 Until a second engineer has enrolled, new keys work at once. After that, two engineers confirm each one, so

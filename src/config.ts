@@ -42,7 +42,9 @@ export type Config = {
   /** Front: send signed actions to these checkers. Without this, the front runs them itself. */
   checkers?: { urls: string[]; tls: Tls };
   /** Checker only. */
-  checkerNode?: { name: string; listen: number; host?: string; tls: Tls; fronts: string[]; lockStaleMs?: number };
+  checkerNode?: { name: string; listen: number; host?: string; tls: Tls; fronts: string[]; lockStaleMs?: number;
+    /** Codes of the first approvers' keys, from `checker proposals`. */
+    founders?: string[] };
   bao?: BaoConfig;
   /** For the approval console. Without it, something in front has to speak HTTPS. */
   tls?: { cert: string; key: string };

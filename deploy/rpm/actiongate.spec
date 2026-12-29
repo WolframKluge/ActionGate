@@ -30,5 +30,6 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 /usr/bin/actiongate-checker
 /usr/bin/actiongate-front
 /usr/bin/actiongate-openbao-setup
+/usr/bin/actiongate-cutoff
 /usr/lib/systemd/system/actiongate-checker.service
 /usr/lib/systemd/system/actiongate-front.service

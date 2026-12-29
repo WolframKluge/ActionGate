@@ -4,6 +4,7 @@
 # The other arguments are only for tests: CA_CRT CLUSTER_CA OPENBAO_TOKEN_FILE
 set -euo pipefail
 E=/etc/actiongate API="$1" CA="${2:-$E/ca.crt}" CLUSTER_CA="${3:-$E/cluster-ca.crt}" TOKEN_FILE="${4:-$E/openbao-token}"
+NODES="${NODES:-$(cat $E/checkers)}"
 [ -n "${BAO_TOKEN:-}" ] || { read -rsp "Root token: " BAO_TOKEN; echo; }
 export BAO_TOKEN
 bao secrets enable -path=actiongate -version=2 kv
@@ -19,6 +20,8 @@ path "actiongate/metadata/proposals/" { capabilities = ["list"] }
 path "kubernetes/creds/actiongate" { capabilities = ["update"] }
 P
 bao auth enable cert
-bao write auth/cert/certs/checker certificate=@"$CA" allowed_common_names=checker token_policies=checker token_ttl=1h token_max_ttl=24h token_no_default_policy=true >/dev/null
+for n in $NODES; do
+  bao write "auth/cert/certs/checker-$n" certificate=@"$CA" allowed_common_names="checker-$n" token_policies=checker token_ttl=1h token_max_ttl=24h token_no_default_policy=true >/dev/null
+done
 if [ "$TOKEN_FILE" = $E/openbao-token ]; then shred -u "$TOKEN_FILE"; fi
 echo "OpenBao is ready for the checkers. Now revoke the root token:  BAO_TOKEN=... bao token revoke -self"

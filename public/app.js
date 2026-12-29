@@ -76,9 +76,12 @@ async function detail(id) {
     h('h2', {}, 'Exact call'), h('pre', {}, `${r.method} ${r.url}`), h('details', {}, h('summary', {}, 'Full details'), h('pre', {}, JSON.stringify(r, null, 2))));
 }
 async function people() {
-  const { holders } = await api('/people');
-  put(JSON.stringify(holders), h('h1', {}, 'People and keys'), h('p', { className: 'soft' }, 'A new key works once two engineers have confirmed it. Check in person whose key it is.'),
-    h('table', {}, holders.map(p => h('tr', {}, h('th', {}, p.name), h('td', {}, p.roles.join(', ')), h('td', {}, p.keys.length ? p.keys.map(k => h('div', {}, `${k.id.slice(0, 8)} ${k.status} `, k.status === 'pending' && can('engineer') && p.id !== me.id && !k.confirms.includes(me.id) && button('Confirm', () => sign('confirm-key', [k.id]), 'quiet'))) : 'no key yet')))));
+  const { holders, proposals } = await api('/people');
+  // With separate checkers, two approvers sign for a new key and the checkers keep the count.
+  const waiting = proposals?.length ? [h('h2', {}, 'Keys waiting for two approvers'), h('table', {}, proposals.map(p => h('tr', {}, h('th', {}, p.name), h('td', {}, p.roles.join(', ')), h('td', {}, `code ${p.code.slice(0, 16)}, ${p.signed.length} of 2`),
+    h('td', {}, can('approver') && [p.id !== me.id && !p.signed.includes(me.id) && button('Confirm', () => sign('confirm-key', [p.code]), 'quiet'), button('Refuse', () => sign('refuse-key', [p.code]), 'quiet')]))))] : [];
+  put(JSON.stringify([holders, proposals]), h('h1', {}, 'People and keys'), h('p', { className: 'soft' }, proposals ? 'A new key works once two approvers have signed for it. Compare the code with the person, in person.' : 'A new key works once two engineers have confirmed it. Check in person whose key it is.'), waiting,
+    h('table', {}, holders.map(p => h('tr', {}, h('th', {}, p.name), h('td', {}, p.roles.join(', ')), h('td', {}, p.keys.length ? p.keys.map(k => h('div', {}, `${k.id.slice(0, 8)} ${k.status} `, !proposals && k.status === 'pending' && can('engineer') && p.id !== me.id && !k.confirms.includes(me.id) && button('Confirm', () => sign('confirm-key', [k.id]), 'quiet'))) : 'no key yet')))));
 }
 async function audit() {
   const a = await api('/audit');
@@ -91,7 +94,7 @@ function enrol(token) {
       const { options } = await api('/enrol/begin', { token });
       const c = await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) });
       const r = await api('/enrol/finish', { token, response: c.toJSON() });
-      $('#main').replaceChildren(h('h1', {}, r.status === 'active' ? 'Your key is ready' : 'Your key has to be confirmed before it works'), h('div', { className: 'row' }, h('a', { className: 'btn', href: '#/' }, 'Continue'))); throw new Error('');
+      $('#main').replaceChildren(h('h1', {}, r.status === 'active' ? 'Your key is ready' : 'Your key has to be confirmed before it works'), r.code ? h('p', {}, `Show this code to the people who confirm you: ${r.code.slice(0, 16)}`) : '', h('div', { className: 'row' }, h('a', { className: 'btn', href: '#/' }, 'Continue'))); throw new Error('');
     })));
 }
 async function render() {

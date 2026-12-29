@@ -9,7 +9,7 @@ tar -xJf "$N" -C "$T" --wildcards '*/bin/node'; install -m 755 "$T"/node-*/bin/n
 cp -r src public rules package.json package-lock.json LICENSE "$L/"
 (cd "$L" && npm ci --omit=dev --ignore-scripts --silent)
 install -m 755 deploy/rpm/actiongate-checker.sh "$R/usr/bin/actiongate-checker"; install -m 755 deploy/rpm/actiongate-front.sh "$R/usr/bin/actiongate-front"
-install -m 755 deploy/openbao-setup.sh "$R/usr/bin/actiongate-openbao-setup"; install -m 644 deploy/rpm/*.service "$R/usr/lib/systemd/system/"
+install -m 755 deploy/openbao-setup.sh "$R/usr/bin/actiongate-openbao-setup"; install -m 755 deploy/cutoff.sh "$R/usr/bin/actiongate-cutoff"; install -m 644 deploy/rpm/*.service "$R/usr/lib/systemd/system/"
 chmod -R u=rwX,go=rX "$R"
 rpmbuild -bb --quiet --target x86_64 --define "_topdir $T/rpm" --define "stage $R" --define "ver $(node -p 'require("./package.json").version')" deploy/rpm/actiongate.spec
 [ -z "${SIGN_KEY:-}" ] || rpmsign --addsign --define "_gpg_name $SIGN_KEY" "$T"/rpm/RPMS/x86_64/*.rpm

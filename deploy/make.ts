@@ -37,8 +37,9 @@ process.umask(0o077); mkdirSync(out, { recursive: true });
 const ssl = (...a: string[]) => execFileSync('openssl', a, { cwd: out, stdio: 'pipe' }), put = (p: string, text: string) => writeFileSync(join(out, p), text);
 ssl('req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-days', '3650', '-keyout', 'ca.key', '-out', 'ca.crt', '-subj', '/CN=ActionGate CA', '-addext', 'keyUsage=critical,keyCertSign,cRLSign');
 /** The common name says what the program is, and OpenBao and the checkers go by it. */
-function certificate(n: Node, cn: 'openbao' | 'checker' | 'front') {
-  const at = `${n.name}/payload/${cn}`, names = [n.name, ...(cn === 'front' ? [host(site.publicUrl), site.gateName] : cn === 'checker' ? [host(site.cluster.webhookUrl)] : [])];
+function certificate(n: Node, kind: 'openbao' | 'checker' | 'front') {
+  // Every checker has its own name, so that one can be cut off without the others.
+  const at = `${n.name}/payload/${kind}`, cn = kind === 'checker' ? `checker-${n.name}` : kind, names = [n.name, ...(kind === 'front' ? [host(site.publicUrl), site.gateName] : kind === 'checker' ? [host(site.cluster.webhookUrl)] : [])];
   put('ext', `subjectAltName=${names.map(x => `DNS:${x}`).join(',')},IP:${n.ip}\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\n`);
   ssl('req', '-newkey', 'rsa:3072', '-nodes', '-keyout', `${at}.key`, '-out', 'csr', '-subj', `/CN=${cn}`); ssl('x509', '-req', '-in', 'csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '825', '-out', `${at}.crt`, '-extfile', 'ext');
 }
@@ -52,7 +53,7 @@ for (const n of site.nodes) {
   // Who may open which port. Everything else is closed.
   const rule = (from: string, port: number) => `rule family="ipv4" source address="${from}" port port="${port}" protocol="tcp" accept\n`; let fw = '';
   if (n.roles.includes('vault')) {
-    certificate(n, 'openbao'); certificate(n, 'checker'); put(`${p}/openbao.hcl`, baoConfig(site, n)); put(`${p}/checker.json`, JSON.stringify(checkerConfig(site, n), null, 2)); put(`${p}/checker.env`, `KUBE_WEBHOOK_SECRET=${webhookSecret}\n`);
+    certificate(n, 'openbao'); certificate(n, 'checker'); put(`${p}/checkers`, vaults.map(v => v.name).join(' ') + '\n'); put(`${p}/openbao.hcl`, baoConfig(site, n)); put(`${p}/checker.json`, JSON.stringify(checkerConfig(site, n), null, 2)); put(`${p}/checker.env`, `KUBE_WEBHOOK_SECRET=${webhookSecret}\n`);
     for (const v of vaults) if (v !== n) fw += rule(v.ip, 8200) + rule(v.ip, 8201);
     for (const f of fronts) if (f !== n) fw += rule(f.ip, 8300); for (const c of site.clusterNets) fw += rule(c, 8301);
   }

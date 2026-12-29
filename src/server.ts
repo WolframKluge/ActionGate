@@ -1,3 +1,4 @@
+import { codeOf } from './action.ts';
 import { isIP } from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
@@ -170,7 +171,7 @@ export function gateServer(e: Engine) {
         s.audit('key-enrolled', { key: k.id, holder: h.id, roles: h.roles, status }, true);
         const engineers = s.all(`SELECT DISTINCT h.id, h.roles FROM keys k JOIN holders h ON h.id=k.holder WHERE k.status='active'`).filter(x => JSON.parse(x.roles).includes('engineer'));
         if (!s.meta('sealed') && engineers.length >= 2) { s.setMeta('sealed', true); s.audit('sealed', { by: 'second engineer enrolled' }, true); }
-        return json(res, 200, { status });
+        return json(res, 200, { status, code: e.cfg.checkers ? codeOf({ id: h.id, name: h.name, roles: h.roles, key: { id: k.id, pubkey: Buffer.from(k.publicKey).toString('base64') } }) : undefined });
       }
       if (route === 'GET /api/me') return json(res, 200, { me, frozen: e.frozen(), sealed: !!s.meta('sealed') });
       if (!me) throw new Refused('sign in first', 401);
@@ -183,7 +184,7 @@ export function gateServer(e: Engine) {
       const one = /^\/api\/requests\/([\w-]+)(\/undo)?$/.exec(path);
       if (one && req.method === 'GET' && !one[2]) return json(res, 200, view(e.request(one[1])));
       if (one && req.method === 'POST' && one[2]) return json(res, 200, { id: e.undo(one[1], me.id).id });
-      if (route === 'GET /api/people') return json(res, 200, { holders: s.all('SELECT * FROM holders ORDER BY name').map(h => ({ ...h, roles: JSON.parse(h.roles), keys: s.all('SELECT id,status,confirms,created FROM keys WHERE holder=?', h.id).map(k => ({ ...k, confirms: JSON.parse(k.confirms) })) })) });
+      if (route === 'GET /api/people') return json(res, 200, { proposals: e.cfg.checkers ? e.proposals().map(({ key, ...p }: any) => p) : null, holders: s.all('SELECT * FROM holders ORDER BY name').map(h => ({ ...h, roles: JSON.parse(h.roles), keys: s.all('SELECT id,status,confirms,created FROM keys WHERE holder=?', h.id).map(k => ({ ...k, confirms: JSON.parse(k.confirms) })) })) });
       if (route === 'GET /api/audit') return json(res, 200, { broken: s.verifyAudit(), entries: s.all('SELECT seq,at,type,alert,data FROM audit ORDER BY seq DESC LIMIT 200').map(a => ({ ...a, data: JSON.parse(a.data) })) });
       throw new Refused('not found', 404);
     } catch (x) { fail(res, x); }

@@ -1,20 +1,32 @@
 // Starts the checker, or manages its approvers from the checker's own console:
-//   checker | checker proposals | checker accept CODE | checker approvers | checker revoke "Name"
+//   checker | checker proposals | checker approvers | checker revoke "Name" | checker verify-record < record.jsonl
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
 import { Refused, sha256 } from './action.ts';
 import { Unavailable } from './bao.ts';
 import { Checker } from './checker.ts';
+import { canonical } from './rules.ts';
 import { loadConfig } from './config.ts';
 import { guard, webhookServer } from './kubernetes.ts';
 
 const cfg = loadConfig(process.env.CHECKER_CONFIG ?? '/etc/actiongate/checker.json'), own = cfg.checkerNode!, c = new Checker(cfg, own.name, own.lockStaleMs);
 const [cmd, arg] = process.argv.slice(2);
-if (cmd === 'proposals') for (const k of await c.bao.list('proposals')) { const p = (await c.bao.get(`proposals/${k}`))!.data; console.log(`${k}  ${p.name}  ${p.roles.join(',')}  key ${sha256(p.key.pubkey).slice(0, 16)}`); }
-else if (cmd === 'accept') { const a = await c.accept(arg); console.log(`${a.name} can now act as ${a.roles.join(', ')}`); }
+if (cmd === 'proposals') for (const p of await c.waiting()) console.log(`${p.code}  ${p.name}  ${p.roles.join(',')}  ${p.signed.length}/2 signatures`);
+else if (cmd === 'verify-record') {
+  // Lines from the journal or the collector. Every run of a checker is its own chain, starting at 1.
+  const runs = new Map<string, { seq: number; hash: string }>(); let bad = 0;
+  for (const line of readFileSync(0, 'utf8').split('\n')) {
+    let j: any; try { j = JSON.parse(line.slice(line.indexOf('{'))); } catch { continue; }
+    if (!j.run) continue;
+    const { hash, ...body } = j, last = runs.get(j.run) ?? { seq: 0, hash: '' };
+    if (j.seq !== last.seq + 1 || j.prev !== last.hash || sha256(canonical(body)) !== hash) { bad++; console.log(`broken at ${j.node} ${j.at}, line ${j.seq} of run ${j.run}`); }
+    runs.set(j.run, { seq: j.seq, hash });
+  }
+  console.log(bad ? `${bad} break(s) in the record` : `${runs.size} chain(s), unbroken`); process.exitCode = bad ? 1 : 0;
+}
 else if (cmd === 'approvers') for (const a of await c.approvers()) console.log(`${a.name}  ${a.roles.join(',')}  ${a.keys.length} key(s)`);
 else if (cmd === 'revoke') { await c.revoke(arg); console.log(`${arg} is removed`); }
-else if (cmd) { console.error('usage: proposals | accept CODE | approvers | revoke "Name"'); process.exitCode = 2; }
+else if (cmd) { console.error('usage: proposals | approvers | revoke "Name" | verify-record'); process.exitCode = 2; }
 else {
   const tls = { cert: readFileSync(own.tls.cert), key: readFileSync(own.tls.key) };
   // Only a front with a certificate from our own authority, and with the right name in it, gets an answer.
@@ -29,6 +41,8 @@ else {
       if (route === 'POST /freeze') return say(200, (await c.freeze(b), {}));
       if (route === 'POST /unfreeze') return say(200, (await c.unfreeze(b), {}));
       if (route === 'POST /propose') return say(200, (await c.propose(b), {}));
+      if (route === 'POST /confirm-key') return say(200, await c.confirm(b));
+      if (route === 'POST /refuse-key') return say(200, (await c.refuse(b), {}));
       if (route === 'POST /dry-run') return say(200, await c.dryRun(b.facade, b.method, b.url, b.type, Buffer.from(b.raw, 'base64')));
       throw new Refused('not found', 404);
     } catch (x: any) {
@@ -38,8 +52,11 @@ else {
   }).listen(own.listen, own.host ?? '127.0.0.1', () => c.audit('started', { listen: own.listen }));
   const every = (ms: number, f: () => Promise<unknown>) => { const go = async () => { try { await f(); } catch (e: any) { if (!(e instanceof Unavailable)) console.error(e.message); } setTimeout(go, ms); }; go(); };
   every(Math.min(5000, c.stale / 2), () => c.recover());
+  every(Math.min(60_000, c.stale), () => c.compare());
+  every(5000, () => c.flush());
   for (const f of cfg.facades) if (f.webhook) {
     const seen = new Map<string, unknown>(), host = { own: c.own.bind(c), running: () => c.running(), s: { meta: (k: string) => seen.get(k), setMeta: (k: string, v: unknown) => { seen.set(k, v); }, audit: c.audit.bind(c) } };
     webhookServer(host, f).listen(f.webhook.listen, f.webhook.host ?? '127.0.0.1'); every(10_000, guard(host, f));
   }
 }
+if (cmd) await c.flush();

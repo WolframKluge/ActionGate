@@ -8,9 +8,12 @@ import type { GateRule } from './rules.ts';
 export const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 export class Refused extends Error { status: number; constructor(m: string, status = 403) { super(m); this.status = status; } }
 export type Role = 'requester' | 'approver' | 'engineer' | 'duty';
-export type SignType = 'login' | 'request' | 'approve' | 'reject' | 'freeze' | 'unfreeze' | 'confirm-key';
+export type SignType = 'login' | 'request' | 'approve' | 'reject' | 'freeze' | 'unfreeze' | 'confirm-key' | 'refuse-key';
 export type Payload = { type: SignType; holder: string | null; items: { id: string; digest: string }[]; nonce: string; issued: number };
 export type Evidence = { payload: string; response: any };
+/** A new key as registered. Its code is the digest of all of it, so a signature over the code covers person, roles and key. */
+export type Proposal = { id: string; name: string; roles: Role[]; key: { id: string; pubkey: string } };
+export const codeOf = (p: Proposal) => sha256(canonical({ id: p.id, name: p.name, roles: p.roles, key: { id: p.key.id, pubkey: p.key.pubkey } }));
 export type Call = { method: string; url: string; contentType: string | null; body: string | null };
 
 /** The description that people sign. The checker makes it again from the call itself, so a hacked front cannot dress it up. */

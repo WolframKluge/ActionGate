@@ -137,6 +137,11 @@ export class Engine {
       if (ids.length && ids[0] !== z.id) throw new Refused('that freeze is over', 409);
       if (z.by === hid || z.lifts.includes(hid!)) throw new Refused('two other people have to lift the freeze'); return;
     }
+    if (this.cfg.checkers && (type === 'confirm-key' || type === 'refuse-key')) {
+      this.#need(hid, 'approver'); const p = ids.length === 1 && this.proposals().find(x => x.code === ids[0]); if (!p) throw new Refused('no such pending key', 404);
+      if (type === 'confirm-key' && (p.id === hid || p.signed.includes(hid!))) throw new Refused('somebody else has to confirm this key'); return;
+    }
+    if (type === 'refuse-key') throw new Refused('not possible here', 400);
     if (type === 'confirm-key') {
       this.#need(hid, 'engineer');
       for (const k of ids) { const key = this.s.get(`SELECT * FROM keys WHERE id=? AND status='pending'`, k); if (!key) throw new Refused('no such pending key', 404); if (key.holder === hid || JSON.parse(key.confirms).includes(hid)) throw new Refused('somebody else has to confirm this key'); }
@@ -156,7 +161,7 @@ export class Engine {
   #contains(r: any) { return !r.undo_of && !!this.rule(r).containment; }
   async begin(type: SignType, hid: string | null, ids: string[]) {
     this.expire(); this.#check(type, hid, ids);
-    const items = type === 'unfreeze' ? [{ id: this.frozen()!.id, digest: sha256(this.frozen()!.id) }] : type === 'freeze' || type === 'login' ? [] : ids.map(x => ({ id: x, digest: type === 'confirm-key' ? sha256(this.s.get('SELECT k.pubkey||h.id||h.name||h.roles v FROM keys k JOIN holders h ON h.id=k.holder WHERE k.id=?', x).v) : this.request(x).digest }));
+    const items = type === 'unfreeze' ? [{ id: this.frozen()!.id, digest: sha256(this.frozen()!.id) }] : type === 'freeze' || type === 'login' ? [] : ids.map(x => ({ id: x, digest: this.cfg.checkers && (type === 'confirm-key' || type === 'refuse-key') ? x : type === 'confirm-key' ? sha256(this.s.get('SELECT k.pubkey||h.id||h.name||h.roles v FROM keys k JOIN holders h ON h.id=k.holder WHERE k.id=?', x).v) : this.request(x).digest }));
     const payload: Payload = { type, holder: hid, items, nonce: id(16), issued: Date.now() };
     const text = canonical(payload), cid = id();
     if (this.#challenges.size > 5000) throw new Refused('busy', 429);
@@ -199,7 +204,8 @@ export class Engine {
     }
     if (p.type === 'unfreeze' && this.cfg.checkers) { await this.checker('POST', '/unfreeze', { payload: text, response }); await this.sync(); }
     else if (p.type === 'unfreeze') { const z = this.frozen()!; z.lifts.push(hid); const lifted = z.lifts.length >= 2; this.s.setMeta('freeze', lifted ? null : z); this.s.audit(lifted ? 'freeze-lifted' : 'freeze-lift-signed', { holder: hid }, true); }
-    if (p.type === 'confirm-key') for (const x of ids) {
+    if (this.cfg.checkers && (p.type === 'confirm-key' || p.type === 'refuse-key')) { await this.checker('POST', `/${p.type}`, { payload: text, response }); await this.sync(); }
+    else if (p.type === 'confirm-key') for (const x of ids) {
       const k = this.s.get('SELECT * FROM keys WHERE id=?', x), confirms = [...JSON.parse(k.confirms), hid];
       this.s.run('UPDATE keys SET confirms=?, status=? WHERE id=?', JSON.stringify(confirms), confirms.length >= 2 ? 'active' : 'pending', x); this.s.stampKey(x);
       this.s.audit(confirms.length >= 2 ? 'key-active' : 'key-confirmed', { key: x, holder: k.holder, by: hid }, true);
@@ -309,12 +315,15 @@ export class Engine {
     if (r.undo_of) this.s.run('UPDATE requests SET undone_by=? WHERE id=?', r.id, r.undo_of);
     this.s.audit('done', { request: r.id, http: o.http, undoOf: r.undo_of ?? undefined });
   }
+  /** Keys that wait for signatures, as the checkers see them. */
+  proposals(): { code: string; id: string; name: string; roles: Role[]; signed: string[] }[] { return this.s.meta('proposals') ?? []; }
   /** Takes the freeze and the approvers from the checkers. Every front then knows the same people. */
   async sync() {
     if (!this.cfg.checkers) return;
     const f = this.s.meta('freeze-to-send');
     if (f) { try { await this.checker('POST', '/freeze', f); } catch (e: any) { if (e.status === 503) throw e; this.s.audit('freeze-refused', { error: e.message }, true); } this.s.setMeta('freeze-to-send', null); }
     const x = await this.checker('GET', '/status', undefined, 6000), before = this.s.meta('freeze');
+    this.s.setMeta('proposals', x.proposals);
     this.s.setMeta('freeze', x.freeze); if (!!before !== !!x.freeze) this.s.audit(x.freeze ? 'frozen' : 'freeze-lifted', { from: 'checker' }, true);
     const keys = new Set<string>();
     this.#tx(() => {
