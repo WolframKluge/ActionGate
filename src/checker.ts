@@ -6,7 +6,7 @@ import { codeOf, describe, Refused, sha256, undoCall, undoRule, verifySignature 
 import type { Evidence, Outcome, Payload, Proposal, Role } from './action.ts';
 import { Bao, Conflict } from './bao.ts';
 import type { Running } from './kubernetes.ts';
-import { canonical, classify, fillPath, removes, trim } from './rules.ts';
+import { canonical, classify, fillPath, removes, tally, trim } from './rules.ts';
 import type { GateRule } from './rules.ts';
 
 type Freeze = { id: string; by: string; at: number; lifts: string[] };
@@ -72,6 +72,18 @@ export class Checker {
     for (let i = 0; i < 20; i++) {
       const { data, version } = await this.state(), out = f(data);
       try { await this.bao.put('state', data, version); return out; } catch (e) { if (!(e instanceof Conflict)) throw e; await new Promise(r => setTimeout(r, Math.random() * 60 * (i + 1))); }
+    }
+    throw new Refused('too busy, try again', 503);
+  }
+
+  /** One count for each person, kept where all checkers see it. */
+  async removal(facade: string, who: string) {
+    const f = this.facade(facade), key = `removals/${sha256(`${f.name} ${who}`)}`;
+    for (let i = 0; i < 20; i++) {
+      const s = await this.bao.get<{ at: number[] }>(key), n = tally(s?.data.at ?? [], f.watch);
+      try { await this.bao.put(key, { at: n.list }, s?.version ?? 0); } catch (e) { if (!(e instanceof Conflict)) throw e; await new Promise(r => setTimeout(r, Math.random() * 60 * (i + 1))); continue; }
+      if (n.alert) this.audit('many-removals', { facade, who, count: n.count, minutes: n.minutes }, true);
+      return { hold: n.hold, count: n.count, minutes: n.minutes };
     }
     throw new Refused('too busy, try again', 503);
   }

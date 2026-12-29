@@ -50,14 +50,17 @@ test('Kubernetes behind the facade', { timeout: 100_000, skip: !BIN && 'set KUBE
   await t.test('the gate\'s own token opens nothing without a signed action', async () => {
     const r = await kubectl(DIRECT, readFileSync(join(W, 'gate-token'), 'utf8'), 'delete', 'ns', 'shop3', '--wait=false'); assert.ok(!r.ok); assert.match(r.out, /ActionGate/);
   });
-  await t.test('an editor cannot take over a node, and an open namespace is reported', async () => {
-    const pod = JSON.stringify({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'take' }, spec: { hostPID: true, containers: [{ name: 'c', image: 'x', securityContext: { privileged: true } }], volumes: [{ name: 'h', hostPath: { path: '/' } }] } });
-    writeFileSync(join(W, 'pod.json'), pod); const make = () => alice('create', '-n', 'shop', '-f', join(W, 'pod.json'), '--dry-run=server');
-    await check(); const seen = () => s.get(`SELECT data FROM audit WHERE type='namespaces-without-pod-security' ORDER BY seq DESC LIMIT 1`).data as string; assert.match(seen(), /"shop"/);
-    const first = await make(); assert.ok(first.ok, first.out); // without Pod Security the cluster takes it
-    await must('label', 'ns', 'shop', 'pod-security.kubernetes.io/enforce=baseline'); const r = await make(); assert.ok(!r.ok); assert.match(r.out, /violates PodSecurity/);
-    await check(); assert.ok(!JSON.parse(seen()).now.includes('shop'));
-    assert.match((await alice('label', 'ns', 'shop', 'pod-security.kubernetes.io/enforce-')).out, /Held|forbidden/i); assert.ok(!(await make()).ok);
+  await t.test('an editor cannot take over a node, on either way in, and the rule comes back', async () => {
+    const pod = (spec: object) => { writeFileSync(join(W, 'pod.json'), JSON.stringify({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'take' }, spec })); return join(W, 'pod.json'); };
+    const c = { name: 'c', image: 'x' }, make = (spec: object, who = alice, ns = 'shop') => who('create', '-n', ns, '-f', pod(spec), '--dry-run=server');
+    const bad = [{ hostPID: true, containers: [c] }, { hostNetwork: true, containers: [c] }, { containers: [{ ...c, securityContext: { privileged: true } }] }, { containers: [c], volumes: [{ name: 'h', hostPath: { path: '/' } }] },
+      { containers: [c], initContainers: [{ ...c, name: 'i', securityContext: { capabilities: { add: ['SYS_ADMIN'] } } }] }, { containers: [{ ...c, ports: [{ containerPort: 80, hostPort: 80 }] }] }];
+    for (let i = 0; i < 40 && (await make(bad[0])).ok; i++) await sleep(300); // The API server takes a moment to load a new rule.
+    for (const spec of bad) for (const who of [alice, mallory]) { const r = await make(spec, who); assert.ok(!r.ok, JSON.stringify(spec)); assert.match(r.out, /ActionGate: a pod here may not have/); }
+    const fine = await make({ containers: [c] }); assert.ok(fine.ok, fine.out); assert.ok((await make(bad[0], mallory, 'kube-system')).ok, 'the cluster\'s own parts still work');
+    assert.ok((await mallory('delete', 'validatingadmissionpolicybinding', 'actiongate-pods')).ok); await check();
+    for (let i = 0; i < 40 && (await make(bad[0])).ok; i++) await sleep(300); assert.ok(!(await make(bad[0])).ok); assert.ok(s.get(`SELECT 1 FROM audit WHERE type='pod-policy-removed' AND alert=1`));
+    assert.match(s.get(`SELECT data FROM audit WHERE type='can-switch-off-the-gate'`).data, /User mallory/);
   });
   await t.test('somebody who is not named cannot put anything before the approvers', async () => {
     const before = s.get('SELECT count(*) n FROM requests').n, r = await kubectl(GATE, 'nina-token', 'delete', 'ns', 'shop3', '--wait=false'); assert.ok(!r.ok); assert.match(r.out, /may not ask/); assert.equal(s.get('SELECT count(*) n FROM requests').n, before);

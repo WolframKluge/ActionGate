@@ -43,6 +43,7 @@ else {
       if (route === 'POST /propose') return say(200, (await c.propose(b), {}));
       if (route === 'POST /confirm-key') return say(200, await c.confirm(b));
       if (route === 'POST /refuse-key') return say(200, (await c.refuse(b), {}));
+      if (route === 'POST /removal') return say(200, await c.removal(String(b.facade), String(b.who)));
       if (route === 'POST /dry-run') return say(200, await c.dryRun(b.facade, b.method, b.url, b.type, Buffer.from(b.raw, 'base64')));
       throw new Refused('not found', 404);
     } catch (x: any) {

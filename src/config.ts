@@ -11,8 +11,8 @@ export type Credential =
   { type: 'passthrough' } | { type: 'header'; name: string; env: string } |
   /** Read again for each use, so a rotated token is picked up. */
   { type: 'bearer-file'; path: string } |
-  /** The client proves itself with a secret ("env"), or with a private key ("keyFile"). A key cannot be read back from the system. */
-  { type: 'oauth'; tokenUrl: string; clientId: string; env?: string; keyFile?: string; audience?: string };
+  /** The client proves itself with a private key, never with a secret: an administrator can read a secret back from the system. */
+  { type: 'oauth'; tokenUrl: string; clientId: string; keyFile: string; audience?: string };
 /** Kubernetes and OpenShift: the API server asks the gate about critical changes that did not come through the facade. */
 export type Webhook = {
   /** "audit" lets everything pass and raises alerts. Start there. */
@@ -24,13 +24,15 @@ export type Webhook = {
   user: string;
   /** The cluster's own controllers. "*" at the end matches a prefix. */
   trusted: string[];
+  /** Namespaces whose pods may use the node itself, such as for a storage driver. System namespaces always may. */
+  privilegedNamespaces?: string[];
 };
 /** Asks the system who the caller is, with the caller's own credential. Nobody unknown can place a request. */
 export type CallerCheck = ({ method: string; path: string; body?: unknown; user: string } |
   /** OAuth token introspection (RFC 7662), with the client from "credential". Works for every kind of token. */
   { introspect: string; user: string }) &
   /** Only people with one of these groups or roles may ask for a critical action. "field" is in the same answer as "user". */
-  { require?: { field: string; any: string[] } };
+  { require: { field: string; any: string[] } };
 export type Facade = {
   caller: CallerCheck;
   /** Removals that pass without approval, counted for each person: alert at one number, hold above the other. */
@@ -83,8 +85,9 @@ export function loadConfig(file: string): Config & { hash: string } {
     if (f.webhook && f.kind !== 'kubernetes') bad(`${f.name}: webhook is for kind "kubernetes"`);
     if (f.webhook && !/^[\w-]{24,}$/.test(process.env[f.webhook.env] ?? '')) bad(`${f.name}: ${f.webhook.env} must hold at least 24 letters and digits`);
     if (f.caller && 'introspect' in f.caller && f.credential.type !== 'oauth') bad(`${f.name}: introspect needs an oauth credential`);
-    if (f.credential.type === 'oauth' && !f.credential.env === !f.credential.keyFile) bad(`${f.name}: give the oauth client either "env" or "keyFile"`);
-    if ('env' in f.credential && f.credential.env && !process.env[f.credential.env]) bad(`${f.name}: environment variable ${f.credential.env} is empty`);
+    if (f.credential.type === 'oauth' && (!f.credential.keyFile || 'env' in f.credential)) bad(`${f.name}: the oauth client signs in with "keyFile", not with a secret`);
+    if (!c.checkerNode && !(f.caller.require?.field && f.caller.require.any?.length)) bad(`${f.name}: "caller.require" must name who may ask for critical actions`);
+    if ('env' in f.credential && !process.env[f.credential.env]) bad(`${f.name}: environment variable ${f.credential.env} is empty`);
   }
   const own = c.facades.flatMap(f => f.upstreamCaFile ? [readFileSync(f.upstreamCaFile, 'utf8')] : []);
   if (own.length) setDefaultCACertificates([...getCACertificates('default'), ...own]);

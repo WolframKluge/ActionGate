@@ -54,7 +54,7 @@ export function facadeServer(e: Engine, f: Facade) {
       let m: Awaited<ReturnType<Engine['inspect']>> = await e.inspect(f, method, url, headers, text), note = '';
       // Allowed removals are counted for each person. A dry run removes nothing; only Kubernetes knows that word.
       if (m.kind === 'pass' && removes(f, method, path) && !(kube && /[?&]dryRun=All(&|$)/.test(url))) {
-        const n = e.removal(f, (await ask()).name);
+        const n = await e.removal(f, (await ask()).name);
         if (n.hold) { m = { kind: 'gate', rule: { ...f.default, method, path: url }, params: {}, snapshot: {} }; note = `, after ${n.count - 1} other removals in ${n.minutes} minutes`; }
       }
       if (m.kind === 'refuse') { e.s.audit('refused', { facade: f.name, method, url: url.slice(0, 300), reason: m.reason }, true); throw new Refused(`Refused: ${m.reason}`, 400); }

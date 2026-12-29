@@ -73,6 +73,13 @@ export function candidates<T extends { method: string; path: string }>(method: s
 export const removes = (f: { allow: AllowRule[] }, method: string, path: string) =>
   f.allow.some(a => (method === 'DELETE' || a.counted) && methodIs(a.method, method) && matchPath(a.path, path));
 
+export type Watch = { minutes: number; alert: number; hold: number };
+/** Adds one removal to the earlier ones, and says what that means. */
+export function tally(before: number[], watch: Watch = { minutes: 10, alert: 10, hold: 25 }) {
+  const now = Date.now(), list = [...before.filter(at => at > now - watch.minutes * 60_000), now].slice(-watch.hold - 1);
+  return { list, alert: list.length === watch.alert, hold: list.length > watch.hold, count: list.length, minutes: watch.minutes };
+}
+
 export async function classify(method: string, path: string, body: unknown, f: { deny?: DenyRule[]; gate: GateRule[]; allow: AllowRule[]; default: Omit<GateRule, 'method' | 'path'> },
   read: (rule: GateRule, params: Record<string, string>) => Promise<Record<string, unknown>>): Promise<Match> {
   const bad = ambiguousPath(path);

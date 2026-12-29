@@ -56,7 +56,8 @@ refused before the approvers see anything.
 
 **Removals one by one:** a `DELETE` on the `allow` list, or an allow rule marked `counted`, is counted for each person.
 By default the 10th in 10 minutes raises `many-removals`, and after the 25th each one is held (`watch` sets other numbers).
-Each front counts for itself, and starts again after a restart.
+With three sites the checkers keep one count for all fronts. If no checker answers, a front counts alone.
+Calls that go around the facade to the system itself are not counted.
 
 ## Try it
 
@@ -81,8 +82,8 @@ unless you set `allowSyncedPasskeys`.
 
 **For your own Keycloak:**
 
-- Let the gate's client sign in with a private key (`keyFile`, client authentication "Signed JWT"), not with a secret.
-  A full administrator can read a secret through the facade, and then act as the gate.
+- The gate's client signs in with a private key (`keyFile`, client authentication "Signed JWT"). Secrets are not
+  accepted, because a full administrator can read one and then act as the gate.
 - On 26.8 or later, give that client the scope `kc-admin-api`, and add an audience mapper for it to `admin-cli` and
   `security-admin-console`. `dev/keycloak-seed.mjs` shows both.
 - Let only the facade reach Keycloak's admin API, and take full admin rights from people.
@@ -103,13 +104,17 @@ use the same rules. The gate's own token opens nothing either, except for the si
 4. Take `cluster-admin` from people. Give them `cluster-reader`, and `edit` in their own projects only. Do not bind `edit`
    to the whole cluster: it can act as system service accounts. Put those who may ask for critical actions in the group
    `actiongate-requesters`. Nobody may keep rights on `validatingwebhookconfigurations` or `mutatingwebhookconfigurations`.
-   On plain Kubernetes, **label every ordinary namespace** `pod-security.kubernetes.io/enforce=baseline` (or `restricted`).
-   Without it, somebody with `edit` can start a privileged pod and take over a node. The gate reports unlabelled
-   namespaces, and does not block such pods itself. OpenShift limits them with its own security context constraints.
+   The gate reports who else has these rights (`can-switch-off-the-gate`).
+   If a driver of yours needs pods that use the node, name its namespace in `webhook.privilegedNamespaces`.
 5. Change to `"mode": "enforce"`. Keep one emergency certificate in a safe, and practise with it.
 
 People use `oc --server https://gate.example:4443`, with the token they have already. Held commands print a link, and run from
-there. Kubernetes does not let a webhook protect itself, so the gate watches it, raises an alert and puts it back
+there.
+
+The gate also installs a rule that the **API server checks itself**: outside the system namespaces, no pod gets the node's
+disk, network or processes, or a privileged container. It holds while the gate is down, and only warns in `audit` mode.
+
+Kubernetes does not let a webhook protect itself, so the gate watches it and the pod rule, raises an alert and puts them back
 within moments. That gap cannot be closed from inside the cluster. It also reports when another admission webhook
 appears or changes. Shells in system namespaces, tokens of system accounts, impersonation and the nodes' own API are refused.
 

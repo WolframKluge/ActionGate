@@ -83,6 +83,34 @@ export function webhookConfig(f: Facade) {
       rules: webhookRules(f) }] };
 }
 
+/** What a pod must not ask for, because it leads from the pod to the node and from there around the gate. */
+const POD_RULES: [string, string][] = [
+  ['!has(object.spec.hostNetwork) || !object.spec.hostNetwork', 'the network of the node'],
+  ['!has(object.spec.hostPID) || !object.spec.hostPID', 'the processes of the node'],
+  ['!has(object.spec.hostIPC) || !object.spec.hostIPC', 'the memory of the node'],
+  ['!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))', 'the disk of the node'],
+  ['variables.all.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)', 'a privileged container'],
+  [`variables.all.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(x, x in ['AUDIT_WRITE','CHOWN','DAC_OVERRIDE','FOWNER','FSETID','KILL','MKNOD','NET_BIND_SERVICE','SETFCAP','SETGID','SETPCAP','SETUID','SYS_CHROOT']))`, 'extra rights in the node kernel'],
+  ['variables.all.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))', 'a port of the node'],
+  [`variables.all.all(c, !has(c.securityContext) || !has(c.securityContext.procMount) || c.securityContext.procMount == 'Default')`, 'an unmasked /proc'],
+  [`variables.all.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type != 'Unconfined') && (!has(object.spec.securityContext) || !has(object.spec.securityContext.seccompProfile) || object.spec.securityContext.seccompProfile.type != 'Unconfined')`, 'no system call filter'],
+  [`!has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls) || object.spec.securityContext.sysctls.all(s, s.name in ['kernel.shm_rmid_forced','net.ipv4.ip_local_port_range','net.ipv4.ip_unprivileged_port_start','net.ipv4.tcp_syncookies','net.ipv4.ping_group_range'])`, 'kernel settings'],
+];
+
+/** Checked by the API server itself, so it holds on every way in and while the gate is down. */
+export function podPolicy(f: Facade) {
+  const w = f.webhook!, name = `${w.name}-pods`, api = 'admissionregistration.k8s.io/v1';
+  const exempt = `request.namespace.startsWith('kube-') || request.namespace == 'openshift' || request.namespace.startsWith('openshift-') || request.namespace in ${JSON.stringify(w.privilegedNamespaces ?? [])}`;
+  return [
+    { apiVersion: api, kind: 'ValidatingAdmissionPolicy', metadata: { name }, spec: { failurePolicy: 'Fail',
+      matchConstraints: { resourceRules: [{ apiGroups: [''], apiVersions: ['v1'], operations: ['CREATE', 'UPDATE'], resources: ['pods', 'pods/ephemeralcontainers'] }] },
+      matchConditions: [{ name: 'not-a-system-namespace', expression: `!(${exempt})` }],
+      variables: [{ name: 'all', expression: 'object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])' }],
+      validations: POD_RULES.map(([expression, what]) => ({ expression, message: `ActionGate: a pod here may not have ${what}` })) } },
+    { apiVersion: api, kind: 'ValidatingAdmissionPolicyBinding', metadata: { name }, spec: { policyName: name, validationActions: w.mode === 'enforce' ? ['Deny'] : ['Warn', 'Audit'] } },
+  ];
+}
+
 /** The gate's own account. It needs every right that it hands out, so it is a cluster administrator. */
 export function identity(f: Facade) {
   const m = /^system:serviceaccount:([^:]+):([^:]+)$/.exec(f.webhook!.user); if (!m) return [];
@@ -110,43 +138,52 @@ function reads(f: Facade) {
   return [...out.values()];
 }
 
-/** Kubernetes never asks a webhook about webhooks, so an administrator can remove ours. This notices, alerts and puts it back. */
-const WEBHOOKS = '/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations';
+const API = '/apis/admissionregistration.k8s.io/v1';
+const PLURAL: Record<string, string> = { ValidatingWebhookConfiguration: 'validatingwebhookconfigurations', ValidatingAdmissionPolicy: 'validatingadmissionpolicies', ValidatingAdmissionPolicyBinding: 'validatingadmissionpolicybindings' };
+const ours = (f: Facade): any[] => [webhookConfig(f), ...podPolicy(f)];
+
+/** Kubernetes asks nobody about changes to these objects, so an administrator can remove ours. This notices, alerts and puts them back. */
 export function guard(e: Host, f: Facade) {
-  const base = WEBHOOKS, want = webhookConfig(f); let down = false, busy: Promise<void> | null = null, again = false;
-  const list = async (path: string) => { const r = await e.own(f, 'GET', path); if (!r.ok) throw new Error(`HTTP ${r.status}`); return (await r.json() as any).items as any[]; };
+  const want = ours(f); let down = false, busy: Promise<void> | null = null, again = false;
+  const list = async (path: string) => { const r = await e.own(f, 'GET', path); if (!r.ok) throw new Error(`HTTP ${r.status} on ${path}`); return (await r.json() as any).items as any[]; };
   /** Says once what changed, not every few seconds. */
   const note = (key: string, now: string[], type: string, first: boolean) => {
     const before: string[] | undefined = e.s.meta(key); if (before && canonical(before) === canonical(now)) return;
     e.s.setMeta(key, now); if (before || first) e.s.audit(type, { facade: f.name, now, before: before ?? [] }, true);
   };
-  /** Other webhooks can change objects, and Kubernetes asks nobody about them. */
-  const others = async () => {
-    const all = (await Promise.all([base, base.replace('validating', 'mutating')].map(list))).flat().filter(x => x.metadata.name !== want.metadata.name);
-    note(`hooks:${f.name}`, all.map(x => `${x.metadata.name} ${sha256(canonical((x.webhooks ?? []).map((w: any) => [w.name, w.clientConfig?.url ?? w.clientConfig?.service, w.rules]))).slice(0, 12)}`).sort(), 'admission-webhooks-changed', false);
-  };
-  /** Without Pod Security, somebody who may only edit a namespace can take over a node. OpenShift limits that itself. */
-  const pods = async () => {
-    const open = (await list('/api/v1/namespaces')).filter(n => !/^kube-/.test(n.metadata.name) && !n.metadata.annotations?.['openshift.io/sa.scc.uid-range'] && !['baseline', 'restricted'].includes(n.metadata.labels?.['pod-security.kubernetes.io/enforce']) && n.metadata.name !== 'actiongate').map(n => n.metadata.name).sort();
-    note(`podsec:${f.name}`, open, 'namespaces-without-pod-security', open.length > 0);
-  };
   // The API server adds defaults, so compare only what we set.
   const covers = (have: any, w: any): boolean => Array.isArray(w) ? Array.isArray(have) && have.length === w.length && w.every((x, i) => covers(have[i], x)) || (!w.length && !have) : w && typeof w === 'object' ? !!have && Object.keys(w).every(k => covers(have[k], w[k])) : have === w;
-  // A selector would quietly switch the webhook off for some objects.
-  const narrowed = (h: any) => (h?.webhooks ?? []).some((x: any) => [x.namespaceSelector, x.objectSelector].some(s => s && canonical(s) !== '{}'));
+  // A selector would quietly switch a rule off for some objects.
+  const narrowed = (h: any) => [...h?.webhooks ?? [], h?.spec?.matchConstraints, h?.spec?.matchResources].some(x => x && [x.namespaceSelector, x.objectSelector].some(s => s && canonical(s) !== '{}')) || !!h?.spec?.paramKind;
+  const restore = async (w: any) => {
+    const base = `${API}/${PLURAL[w.kind]}`, r = await e.own(f, 'GET', `${base}/${w.metadata.name}`);
+    if (r.status !== 404 && !r.ok) throw new Error(`HTTP ${r.status}`);
+    const have = r.status === 404 ? null : await r.json() as any, webhook = w.kind === 'ValidatingWebhookConfiguration', key = webhook ? `webhook:${f.name}` : `installed:${f.name}:${w.kind}`;
+    if (have && !narrowed(have) && covers(have, { ...w, metadata: { name: w.metadata.name } })) return;
+    const first = !e.s.meta(key);
+    e.s.audit(`${webhook ? 'webhook' : 'pod-policy'}-${first ? 'installed' : have ? 'changed' : 'removed'}`, { facade: f.name, object: w.kind, restoring: true }, !first);
+    const p = have ? await e.own(f, 'PUT', `${base}/${w.metadata.name}`, { ...w, metadata: { ...w.metadata, resourceVersion: have.metadata.resourceVersion } }) : await e.own(f, 'POST', base, w);
+    if (!p.ok) throw new Error(`could not restore ${w.kind}: HTTP ${p.status} ${(await p.text()).slice(0, 300)}`);
+    e.s.setMeta(key, true);
+  };
+  /** Other webhooks can change objects, and Kubernetes asks nobody about them. */
+  const others = async () => {
+    const all = (await Promise.all([`${API}/validatingwebhookconfigurations`, `${API}/mutatingwebhookconfigurations`].map(list))).flat().filter(x => x.metadata.name !== f.webhook!.name);
+    note(`hooks:${f.name}`, all.map(x => `${x.metadata.name} ${sha256(canonical((x.webhooks ?? []).map((w: any) => [w.name, w.clientConfig?.url ?? w.clientConfig?.service, w.rules]))).slice(0, 12)}`).sort(), 'admission-webhooks-changed', false);
+  };
+  /** Who could remove what stands above. Only the emergency account and the cluster itself should be able to. */
+  const switches = async () => {
+    const rbac = '/apis/rbac.authorization.k8s.io/v1', [roles, bindings] = await Promise.all([list(`${rbac}/clusterroles`), list(`${rbac}/clusterrolebindings`)]);
+    const has = (l: string[] | undefined, x: string[]) => !!l?.some(v => v === '*' || x.includes(v));
+    const able = new Set(roles.filter(r => r.rules?.some((u: any) => has(u.apiGroups, ['admissionregistration.k8s.io']) && has(u.resources, Object.values(PLURAL)) && has(u.verbs, ['update', 'patch', 'delete', 'deletecollection']) && !u.resourceNames?.length)).map(r => r.metadata.name));
+    const system = (s: any) => s.kind === 'ServiceAccount' ? /^(kube-.*|openshift|openshift-.*)$/.test(s.namespace) || `system:serviceaccount:${s.namespace}:${s.name}` === f.webhook!.user : s.name.startsWith('system:');
+    const who = bindings.filter(b => able.has(b.roleRef.name)).flatMap(b => b.subjects ?? []).filter(s => !system(s)).map(s => `${s.kind} ${s.namespace ? `${s.namespace}/` : ''}${s.name}`);
+    note(`off:${f.name}`, [...new Set(who)].sort(), 'can-switch-off-the-gate', who.length > 0);
+  };
   const look = async () => {
     try {
-      const r = await e.own(f, 'GET', `${base}/${want.metadata.name}`);
-      if (r.status !== 404 && !r.ok) throw new Error(`HTTP ${r.status}`);
-      const have = r.status === 404 ? null : await r.json() as any;
-      if (!have || narrowed(have) || !covers(have.webhooks, want.webhooks)) {
-        const first = !e.s.meta(`webhook:${f.name}`);
-        e.s.audit(first ? 'webhook-installed' : have ? 'webhook-changed' : 'webhook-removed', { facade: f.name, restoring: true }, !first);
-        const p = have ? await e.own(f, 'PUT', `${base}/${want.metadata.name}`, { ...want, metadata: { ...want.metadata, resourceVersion: have.metadata.resourceVersion } }) : await e.own(f, 'POST', base, want);
-        if (!p.ok) throw new Error(`could not restore the webhook: HTTP ${p.status} ${(await p.text()).slice(0, 300)}`);
-        e.s.setMeta(`webhook:${f.name}`, true);
-      }
-      await others(); await pods();
+      for (const w of want) await restore(w);
+      await others(); await switches();
       if (down) { down = false; e.s.audit('webhook-check-back', { facade: f.name }); }
     } catch (x: any) { if (!down) { down = true; e.s.audit('webhook-check-failed', { facade: f.name, error: x.message }, true); } }
   };
@@ -157,10 +194,11 @@ export function guard(e: Host, f: Facade) {
   };
 }
 
-/** Hears about a change to our webhook at once, instead of at the next look. Returns a function that stops it. */
+/** Hears about a change to our objects at once, instead of at the next look. Returns a function that stops it. */
 export function watchWebhook(e: Host, f: Facade, check: () => Promise<void>) {
-  const stop = new AbortController(), path = `${WEBHOOKS}?watch=true&fieldSelector=${encodeURIComponent(`metadata.name=${f.webhook!.name}`)}&timeoutSeconds=300`;
-  (async () => {
+  const stop = new AbortController();
+  for (const w of ours(f)) (async () => {
+    const path = `${API}/${PLURAL[w.kind]}?watch=true&fieldSelector=${encodeURIComponent(`metadata.name=${w.metadata.name}`)}&timeoutSeconds=300`;
     while (!stop.signal.aborted) {
       try { const r = await e.own(f, 'GET', path, undefined, AbortSignal.any([stop.signal, AbortSignal.timeout(310_000)])); if (r.ok) for await (const _ of r.body!) await check(); else await r.body?.cancel(); } catch { /* the timer still looks */ }
       await new Promise(r => setTimeout(r, 1000));

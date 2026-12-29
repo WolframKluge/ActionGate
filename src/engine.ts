@@ -6,7 +6,7 @@ import type { Config, Facade } from './config.ts';
 import { describe, Refused, sha256, undoCall, undoRule, verifySignature } from './action.ts';
 import type { Outcome, Payload, Role, SignType } from './action.ts';
 import { call as send } from './net.ts';
-import { canonical, classify, fillPath, trim } from './rules.ts';
+import { canonical, classify, fillPath, tally, trim } from './rules.ts';
 import type { GateRule, Match } from './rules.ts';
 import { id, Store } from './store.ts';
 
@@ -58,18 +58,17 @@ export class Engine {
   }
   /** How the gate proves who it is to the sign-in service (RFC 7523 with a key). */
   #client(c: Extract<Facade['credential'], { type: 'oauth' }>): Record<string, string> {
-    if (!c.keyFile) return { client_id: c.clientId, client_secret: process.env[c.env!]! };
     const now = Math.floor(Date.now() / 1000), part = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
     const body = `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ iss: c.clientId, sub: c.clientId, aud: c.audience ?? c.tokenUrl, jti: randomUUID(), iat: now, exp: now + 60 })}`;
     return { client_id: c.clientId, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', client_assertion: `${body}.${signWith('sha256', Buffer.from(body), createPrivateKey(readFileSync(c.keyFile))).toString('base64url')}` };
   }
-  /** Removals by one person that passed without approval, in the last minutes. */
-  #removed = new Map<string, number[]>();
-  removal(f: Facade, who: string) {
-    const w = f.watch ?? { minutes: 10, alert: 10, hold: 25 }, key = `${f.name} ${who}`, now = Date.now();
-    const list = [...(this.#removed.get(key) ?? []).filter(at => at > now - w.minutes * 60_000), now].slice(-w.hold - 1); this.#removed.set(key, list);
-    if (list.length === w.alert) this.s.audit('many-removals', { facade: f.name, who, count: list.length, minutes: w.minutes }, true);
-    return { hold: list.length > w.hold, count: list.length, minutes: w.minutes };
+  /** Removals by one person that passed without approval. The checkers count for all sites together. */
+  async removal(f: Facade, who: string): Promise<{ hold: boolean; count: number; minutes: number }> {
+    // Without checkers that answer, daily work must go on: this front then counts alone.
+    if (this.cfg.checkers) { const n = await this.checker('POST', '/removal', { facade: f.name, who }, 5000).catch(() => null); if (n) return n; }
+    const key = `removals:${f.name} ${who}`, n = tally(this.s.meta(key) ?? [], f.watch); this.s.setMeta(key, n.list);
+    if (n.alert) this.s.audit('many-removals', { facade: f.name, who, count: n.count, minutes: n.minutes }, true);
+    return n;
   }
   async running() { return this.current; }
   /** A call with the gate's own credential, for its own upkeep. */

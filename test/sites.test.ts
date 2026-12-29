@@ -105,9 +105,10 @@ test('three sites', { timeout: 110_000, skip: (!BIN || !BAO) && 'set KUBE_BIN an
     const direct = await kubectl(DIRECT, readFileSync(join(W, 'dc1', 'front-token'), 'utf8'), 'create', 'clusterrolebinding', 'x', '--clusterrole=view', '--user=eve'); assert.match(direct.out, /forbidden/i, 'the front itself has no rights');
   });
   await t.test('a removal that is held because there were many runs through the checkers too', part(1), async () => {
-    fc.facades[0].watch = { minutes: 10, alert: 1, hold: 0 };
+    // 25 removals, spread over all checkers. None of them alone has seen enough.
+    for (let n = 0; n < 25; n++) assert.equal((await ask(n % 3, 'POST', '/removal', { facade: fc.facades[0].name, who: 'alice' })).json.hold, false);
     await must('create', 'configmap', 'gone', '-n', 'shop'); const r = await kubectl('https://127.0.0.1:27443', 'alice-token', '--tls-server-name', 'localhost', 'delete', 'configmap', 'gone', '-n', 'shop'); assert.match(r.out, /Held/);
-    const id = last().id; await sign('request', 'anna', id); await sign('approve', 'bernd', id); assert.equal((await ends(id)).status, 'done', e.request(id).error); assert.ok(!(await root('get', 'configmap', 'gone', '-n', 'shop')).ok); delete fc.facades[0].watch;
+    const id = last().id; await sign('request', 'anna', id); await sign('approve', 'bernd', id); assert.equal((await ends(id)).status, 'done', e.request(id).error); assert.ok(!(await root('get', 'configmap', 'gone', '-n', 'shop')).ok);
   });
   await t.test('a hacked front gets nothing', part(1), async () => {
     paused = true; // Our own front holds still, so the attack is alone.
