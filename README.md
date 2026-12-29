@@ -1,4 +1,4 @@
-# ActionGate (working name)
+# ActionGate
 
 A facade that sits in front of an admin console or API. People keep the tools they have. Ordinary calls pass
 straight through. A **critical action** is held until the right people have signed exactly that action with a
@@ -36,7 +36,7 @@ pipeline, `human` needs a person. Start with the [P1 list](https://github.com/Wo
 
 Contents: [What happens to a call](#what-happens-to-a-call) · [Try it](#try-it) · [Kubernetes](#openshift-and-kubernetes) ·
 [Three sites](#three-sites-the-checker-and-openbao) · [Deploy](#provision-and-deploy-the-servers) ·
-[Pipeline](#build-with-kimi-and-opus-on-github) · [Roles](#roles) · [Security](#how-it-holds-up) · [Limits](#what-it-does-not-do-yet)
+[Pipeline](#build-with-kimi-and-opus-on-github) · [Roles](#roles)
 
 ## What happens to a call
 
@@ -156,8 +156,6 @@ The sticks and `out/` hold secrets. Wipe the sticks afterwards and lock away `ou
 **After a restart** a person types the disk passphrase and three OpenBao keys. The two other sites carry on meanwhile.
 **A dead server:** write its stick again from the same `out/` folder, remove the old one with `bao operator raft remove-peer NAME`, install, unseal. Practise this once: it has not been tried yet.
 
-Not done yet: a run on real hardware or OpenShift. The packages were installed and started as three AlmaLinux 9 systems without systemd, SELinux and firewalld. The installation file was only checked for its syntax. In this small set-up, front and checker share a server at two sites; for full separation, give the front its own servers (role `front` only).
-
 ## Build with Kimi and Opus on GitHub
 
 The workflow `.github/workflows/build.yml` lets two models work on this repository through [Requesty](https://www.requesty.ai): Kimi writes the code, Opus reviews and fixes it, and you get a pull request. It only starts when the owner starts it. It runs the type check
@@ -179,44 +177,3 @@ With three sites, keys are accepted at a checker's console (step 7 above). With 
 `duty` watches. Neither combines with anything else. Anyone can freeze, and two *other* people lift the freeze.
 Until a second engineer has enrolled, new keys work at once. After that, two engineers confirm each one, so
 **enrol two engineers first** in a real installation.
-
-## How it holds up
-
-- The signature covers the exact call, its body and the target's state. Change any of them and nothing runs.
-- Before each run, all signatures are checked again. Editing a row in the database runs nothing.
-- One action runs at a time, so parallel requests cannot race past the cap. A batch stops at its first failure.
-- A caller must be signed in to the system behind, and approvers see who that is. Strangers cannot place a request.
-- Keys, roles and the record carry a keyed hash. A key planted in the database is refused.
-- A freeze does not stop containment, such as disabling a user. So a stolen key cannot use it to protect an attacker.
-- Bodies and old values are encrypted at rest. Passwords and tokens are hidden from approvers and the record.
-- If the gate fails, critical actions stop. So do the passed-through ones: keep an emergency way in. ([#39](https://github.com/WolframKluge/ActionGate/issues/39))
-
-## What it does not do yet
-
-With three sites, these gaps matter most:
-
-- After 100 key registrations, no new key can be registered ([#17](https://github.com/WolframKluge/ActionGate/issues/17)).
-- Root on one checker can accept a new approver key alone ([#18](https://github.com/WolframKluge/ActionGate/issues/18)), or change rules and webhook mode there ([#19](https://github.com/WolframKluge/ActionGate/issues/19)).
-- No backup of OpenBao ([#22](https://github.com/WolframKluge/ActionGate/issues/22)), and no health alerts ([#23](https://github.com/WolframKluge/ActionGate/issues/23)).
-- The checker's record stays in the server's journal, where root can change it ([#21](https://github.com/WolframKluge/ActionGate/issues/21)).
-- One critical action runs at a time, across all clusters ([#28](https://github.com/WolframKluge/ActionGate/issues/28)).
-
-Also:
-
-- Each front has its own list of waiting requests. If a front is lost, people send those again. What was signed and handed to a checker is safe. ([#26](https://github.com/WolframKluge/ActionGate/issues/26))
-- **It protects nothing that can be reached another way.** Put the system behind it on a network where only the
-  gate can connect, and take critical rights from people's accounts. Only the Kubernetes webhook
-  notices a bypass. ([#38](https://github.com/WolframKluge/ActionGate/issues/38))
-- HTTP only. No LDAP, RDP, SSH or database protocols. WebSockets pass or are refused, but cannot be held. ([#42](https://github.com/WolframKluge/ActionGate/issues/42), [#43](https://github.com/WolframKluge/ActionGate/issues/43))
-- Only Keycloak and plain Kubernetes are tested. Other systems need their own rules in the configuration. ([#34](https://github.com/WolframKluge/ActionGate/issues/34), [#40](https://github.com/WolframKluge/ActionGate/issues/40))
-- A deleted Keycloak user comes back with the same ID, groups and realm roles, but without password, second
-  factor or client roles. ([#44](https://github.com/WolframKluge/ActionGate/issues/44))
-- Without separate checkers: whoever controls the gate's host controls the gate: its code, rules, key list and upstream credential. Protect it
-  like a domain controller. The freeze lives in the gate too, so also practise disabling its account in Keycloak.
-- It refuses synced passkeys, but believes what the key says about itself. It does not check the maker's certificate. ([#41](https://github.com/WolframKluge/ActionGate/issues/41))
-- Without separate checkers: whoever can write the database still can delete rows, such as the count for the cap or the freeze.
-- One stolen key can disable up to 20 accounts an hour. There is no list of accounts that need more signatures yet. ([#32](https://github.com/WolframKluge/ActionGate/issues/32))
-- An approver on a compromised computer can be shown something false. Use separate computers for approvals. ([#45](https://github.com/WolframKluge/ActionGate/issues/45))
-- Without separate checkers: one process, one SQLite file, no high availability. ([#40](https://github.com/WolframKluge/ActionGate/issues/40))
-- With checkers: whoever takes over a checker's server can act on the cluster until its login is taken away. ([#20](https://github.com/WolframKluge/ActionGate/issues/20))
-- `auditWebhook` sends the record to monitoring. Without it, someone on the host can cut off the end unseen.
