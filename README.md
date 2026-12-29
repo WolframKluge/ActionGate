@@ -15,6 +15,29 @@ Based on [OSA pattern SP-071, Critical Role Separation](https://www.opensecurity
                               approval console ──► security key ──► cap ──► hold ──► run ──► undo
 ```
 
+There are two ways to run it: **one gate** (the picture above, for trying it out), or **[three sites](#three-sites-the-checker-and-openbao)**
+with a separate checker and OpenBao, where the part that people reach has no rights.
+
+## Status (29 December 2026)
+
+A pilot that passes its own tests. **Not ready for production.**
+
+| Part | State |
+|---|---|
+| Gate with Keycloak | Tested with Keycloak 26.4.7 and its console |
+| Gate with Kubernetes | Tested with plain Kubernetes 1.33. Not on OpenShift |
+| Three sites | Failure tests pass, all on one machine |
+| Server installation | Packages installed on AlmaLinux 9 without systemd, SELinux or firewalld. USB stick not tried |
+| Kimi and Opus pipeline | Written, not run yet |
+| Other products | Not started: Entra ID, vCenter, AD, IPA, NetApp, NetBackup, Nutanix AHV, Zscaler |
+
+The work is tracked in [issues](https://github.com/WolframKluge/ActionGate/issues): `P1` first, `P2` before production, `P3` later; `agent` can go to the
+pipeline, `human` needs a person. Start with the [P1 list](https://github.com/WolframKluge/ActionGate/issues?q=is%3Aissue+is%3Aopen+label%3AP1).
+
+Contents: [What happens to a call](#what-happens-to-a-call) · [Try it](#try-it) · [Kubernetes](#openshift-and-kubernetes) ·
+[Three sites](#three-sites-the-checker-and-openbao) · [Deploy](#provision-and-deploy-the-servers) ·
+[Pipeline](#build-with-kimi-and-opus-on-github) · [Roles](#roles) · [Security](#how-it-holds-up) · [Limits](#what-it-does-not-do-yet)
+
 ## What happens to a call
 
 | Call | Result |
@@ -125,7 +148,7 @@ The sticks and `out/` hold secrets. Wipe the sticks afterwards and lock away `ou
     actiongate-openbao-setup https://api.ocp.example.internal:6443
     BAO_TOKEN=... bao token revoke -self    # the root token is not needed again
 
-**7. People.** On the front: `sudo actiongate-front invite "Ana Ruiz" requester,approver`. After she has registered her key, at a checker: `sudo actiongate-checker proposals`, compare, then `accept CODE`.
+**7. People.** On the front: `sudo actiongate-front invite "Ana Ruiz" requester,approver`. After they have registered their key, at a checker: `sudo actiongate-checker proposals`, compare, then `accept CODE`.
 
 **8. Watch, then switch on.** Read the warnings with `journalctl -u actiongate-checker`. When only expected ones are left, set `webhook.mode` to `enforce` in `/etc/actiongate/checker.json` on all three servers and restart `actiongate-checker`.
 
@@ -137,7 +160,9 @@ Not done yet: a run on real hardware or OpenShift. The packages were installed a
 
 ## Build with Kimi and Opus on GitHub
 
-The workflow `.github/workflows/build.yml` lets two models work on this repository through [Requesty](https://www.requesty.ai): Kimi writes the code, Opus reviews and fixes it, and you get a pull request. It only starts when the owner starts it.
+The workflow `.github/workflows/build.yml` lets two models work on this repository through [Requesty](https://www.requesty.ai): Kimi writes the code, Opus reviews and fixes it, and you get a pull request. It only starts when the owner starts it. It runs the type check
+and unit tests only, so run the other suites yourself before you merge ([#15](https://github.com/WolframKluge/ActionGate/issues/15)). To work on a ticket, paste its
+text as the task.
 
 1. In Requesty, make an API key **with a spending limit**.
 2. On GitHub: Settings > Secrets and variables > Actions > New repository secret: `REQUESTY_API_KEY`.
@@ -149,6 +174,7 @@ The code goes to Requesty and the model providers. The agents can run commands o
 
 ## Roles
 
+With three sites, keys are accepted at a checker's console (step 7 above). With one gate:
 `requester` and `approver` can go together, but nobody approves their own request. `engineer` confirms new keys, and
 `duty` watches. Neither combines with anything else. Anyone can freeze, and two *other* people lift the freeze.
 Until a second engineer has enrolled, new keys work at once. After that, two engineers confirm each one, so
@@ -166,6 +192,16 @@ Until a second engineer has enrolled, new keys work at once. After that, two eng
 - If the gate fails, critical actions stop. So do the passed-through ones: keep an emergency way in.
 
 ## What it does not do yet
+
+With three sites, these gaps matter most:
+
+- After 100 key registrations, no new key can be registered ([#17](https://github.com/WolframKluge/ActionGate/issues/17)).
+- Root on one checker can accept a new approver key alone ([#18](https://github.com/WolframKluge/ActionGate/issues/18)), or change rules and webhook mode there ([#19](https://github.com/WolframKluge/ActionGate/issues/19)).
+- No backup of OpenBao ([#22](https://github.com/WolframKluge/ActionGate/issues/22)), and no health alerts ([#23](https://github.com/WolframKluge/ActionGate/issues/23)).
+- The checker's record stays in the server's journal, where root can change it ([#21](https://github.com/WolframKluge/ActionGate/issues/21)).
+- One critical action runs at a time, across all clusters ([#28](https://github.com/WolframKluge/ActionGate/issues/28)).
+
+Also:
 
 - Each front has its own list of waiting requests. If a front is lost, people send those again. What was signed and handed to a checker is safe.
 - **It protects nothing that can be reached another way.** Put the system behind it on a network where only the
